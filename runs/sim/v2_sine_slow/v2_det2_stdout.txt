@@ -1,0 +1,4 @@
+[3/3] receiving frames 640x480
+LOCK conf 0.74 at pan 9.4 tilt -4.7
+log: runs/sim/v2_sine_slow/v2_det2_track.csv
+terminate called without an active exception

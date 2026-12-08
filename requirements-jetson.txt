@@ -1,0 +1,16 @@
+# Jetson Orin Nano, JetPack 7.2 (L4T R39.2, Ubuntu 24.04, Python 3.12, CUDA 13.2). Tested 2026-12-07.
+#   sudo apt install nvidia-jetpack python3-venv python3-pip python3-dev
+#   python3 -m venv venv && . venv/bin/activate
+#   pip install -r requirements-jetson.txt
+# torch comes from PyTorch's cu132 index. Its sm_80 kernels run on Orin (sm_87); results match the laptop
+# to 0.1 px. Do NOT use the pypi.jetson-ai-lab.io sbsa/cu130 wheels (built for Thor/Spark only: sm_110/sm_121)
+# or the cu130 wheels (warn that sm_87 is unsupported).
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.14.1+cu132
+torchvision==0.29.1+cu132
+ultralytics==8.4.185
+opencv-python==5.0.0.93
+numpy==2.5.4
+pillow==13.0.0
+pyzmq==27.2.0
+git+https://github.com/ultralytics/CLIP.git

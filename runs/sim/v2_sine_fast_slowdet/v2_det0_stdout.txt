@@ -1,0 +1,19 @@
+[3/3] receiving frames 640x480
+LOCK conf 0.74 at pan 9.4 tilt -4.7
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.77 at pan 39.2 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.73 at pan -13.1 tilt -4.7
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.73 at pan 35.8 tilt -4.7
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan 33.2 tilt -4.7
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan -16.3 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan 33.2 tilt -4.7
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.78 at pan -16.4 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan 37.2 tilt -4.6
+log: runs/sim/v2_sine_fast_slowdet/v2_det0_track.csv

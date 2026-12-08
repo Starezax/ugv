@@ -1,0 +1,63 @@
+[3/3] receiving frames 640x480
+LOCK conf 0.74 at pan 9.4 tilt -4.7
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan 39.1 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan -8.5 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 24.7 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 36.7 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan -3.4 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan -17.8 tilt -4.7
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan 19.5 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan 37.7 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan 2.2 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan -19.5 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan 16.9 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan 38.9 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan -14.1 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan 31.2 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan -10.2 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 26.7 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.77 at pan 33.7 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan -8.1 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 24.2 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 36.8 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan -2.8 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan -19.3 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 18.8 tilt -4.5
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 38.1 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.74 at pan 2.7 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan -19.9 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan 33.9 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.76 at pan -13.5 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.77 at pan 30.3 tilt -4.6
+LOST (no measurement for 1.0 s), holding
+LOCK conf 0.75 at pan -9.4 tilt -4.7
+log: runs/sim/v2_sine_fast_slowdet/v1_det0_track.csv

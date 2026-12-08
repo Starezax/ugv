@@ -1,0 +1,3 @@
+[3/3] receiving frames 640x480
+LOCK conf 0.74 at pan 9.4 tilt -4.7
+log: runs/sim/v3fix_sine_slow/v3_det5_track.csv
