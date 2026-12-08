@@ -1,0 +1,32 @@
+{
+ "v3_det2": {
+  "frames": 519,
+  "mae_deg": 11.353098265895953,
+  "rms_deg": 15.826294523205997,
+  "p90_deg": 29.767,
+  "max_deg": 42.769,
+  "in_frame": 1.0,
+  "within_5deg": 0.464354527938343,
+  "center_px_mae": 54.09466199655965,
+  "det_age_ms_med": 450.807,
+  "det_ms_med": 392.656,
+  "loop_ms_med": 29.87,
+  "cmds_sent": 559,
+  "locked_frac": 0.9748743718592965
+ },
+ "v3_det0": {
+  "frames": 518,
+  "mae_deg": 12.026361003861004,
+  "rms_deg": 17.579673714527992,
+  "p90_deg": 32.895,
+  "max_deg": 55.639,
+  "in_frame": 1.0,
+  "within_5deg": 0.4247104247104247,
+  "center_px_mae": 57.30258985837523,
+  "det_age_ms_med": 451.878,
+  "det_ms_med": 397.322,
+  "loop_ms_med": 29.543,
+  "cmds_sent": 576,
+  "locked_frac": 0.9814814814814815
+ }
+}

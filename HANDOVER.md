@@ -1,6 +1,7 @@
 # Handover: UGV text-guided tracking (AI course project)
 
-Last updated: 2026-10-24 by Zakhar (29/30 sequences recorded, `record.py` + `run_seq.sh`); 2026-10-24 midterm fixes
+Last updated: 2026-12-08 -- **Jetson on the robot, V2/V3 (`track.py`), simulator results, first driving run: see
+section 25 first.** Before that: 2026-10-24 by Zakhar (29/30 sequences recorded, `record.py` + `run_seq.sh`); 2026-10-24 midterm fixes
 (camera-jump fix, zoom for far objects, quick GT + metrics in `eval/`)
 
 ## 1. What the project is
@@ -28,10 +29,11 @@ Full plan, scenarios S1-S6 and metrics: see the proposal PDF.
 | V1 baseline on the robot | done; oscillation on a stationary target fixed with settle gating (2026-10-10) |
 | Search + approach mode | first version works; 2026-10-24: camera-jump bug fixed, zoom tiles/ROI for far objects; only replay-tested -- **needs robot runs** (`--no-drive` first) |
 | Camera calibration | done 2026-10-11, `calib.npz` in the repo (fx ~270 px, HFOV ~100 deg, RMS 2.0 px), see section 9 |
-| Latency measurement | detector 102 ms/frame median on the laptop CPU (`eval/`); Pi end-to-end log still not analysed |
+| Latency measurement | detector 102 ms/frame median on the laptop CPU (`eval/`); **Jetson: detector 32 ms, capture -> command 42.7 ms median / 52.8 ms p95** (section 25.4) |
 | Sequence recording (S1-S6) | 29/30 done 2026-10-18, only `S6_seq05` missing -- see section 6; quick GT on 308 frames in `eval/gt.json` |
-| Jetson availability | not confirmed (ask UGV club) |
-| V2 / V3 / V4 | not started |
+| Jetson availability | **done 2026-12-08**: Jetson Orin on the robot, cable to the Pi, Tailscale access (section 25.1) |
+| V2 / V3 | **written 2026-12-08** (`track.py`), compared in the closed-loop simulator (section 25.6); robot runs TODO |
+| V4 | not started |
 
 ## 3. Hardware and how it is wired
 
@@ -495,8 +497,13 @@ box; `colour_p` = CLIP colour probability (first-lock frames or re-check frames)
 | `laptop_v1.py` | laptop | V1 baseline (gimbal only) |
 | `laptop_approach.py` | laptop | search + confirm + track + drive (section 17) |
 | `detector.py` | laptop | YOLO-World wrapper: full / tiles / roi modes, CLIP colour check, optional `--attr-check` |
-| `tracker.py` | laptop | template tracker bridging detector misses |
-| `replay_bridge.py` | laptop | fake bridge: replay a recording, or `--sim` crude gimbal simulation |
+| `tracker.py` | laptop/Jetson | template tracker bridging detector misses (GPU backend on the Jetson) |
+| `track.py` | Jetson | gimbal tracking V1/V2/V3 in one script (section 25.5) |
+| `view.py` | laptop | video window + keys for a headless run on the Jetson (`--view-port`) |
+| `eval/sim_track.py` | Jetson | closed-loop V1/V2/V3 comparison on the simulator (section 25.6) |
+| `bench_jetson.py`, `trk_compare.py`, `trk_profile.py` | Jetson | detector benchmark; tracker GPU vs CPU check and profile |
+| `requirements-jetson.txt` | -- | Python packages for the Jetson venv |
+| `replay_bridge.py` | laptop | fake bridge: replay a recording, or `--sim` gimbal simulation (moving target, ground truth) |
 | `record.py`, `run_seq.sh` | laptop | record every frame (+ V1 tracking) for S1-S6 |
 | `calibrate.py` | laptop | checkerboard calibration -> `calib.npz` |
 | `eval/` | laptop | quick GT, detector benchmark (incl. OWLv2), metrics, object-size study; `eval/README.md` |
@@ -677,3 +684,214 @@ After the midterm (owners from the proposal):
 - **Zakhar**: CVAT annotation (OWLv2 pre-annotation), evaluation harness for detector-rate replay, `S6_seq05`, run on
   the Pi itself / Jetson.
 - Experiments: 4 variants x S1-S6 x 5 runs; approach success rate and stop distance at 2/4/6 m.
+
+## 25. Jetson, V2/V3, live driving (2026-12-08)
+
+Short version: the Jetson now runs the whole pipeline on the robot (detector on the GPU, about 3-4x faster than the
+laptop CPU). The laptop is only for SSH and the video window. V2 and V3 are written (`track.py`) and compared
+in a closed-loop simulator. The first driving run on the robot reached the target. Search now waits for a still image.
+
+### 25.1 Hardware and network (what is set up now)
+
+```
+laptop --(Tailscale, any network)--> Jetson --(ethernet cable, 10.0.0.2 <-> 10.0.0.1)--> Pi --(UART)--> ESP32
+```
+
+| Device | Address | Login | Notes |
+|---|---|---|---|
+| Jetson Orin (8 GB) | **`100.104.194.27`** (Tailscale, fixed), Wi-Fi `WIFI-UCU` (DHCP, changes) | `admin`, passwordless sudo | hostname `admin`; JetPack 7.2.2 (L4T R39.2), Ubuntu 24.04, Python 3.12, CUDA 13.2, cuDNN 9.20, TensorRT 11.4 |
+| Raspberry Pi | `10.0.0.1` on the cable (also still `192.168.50.5` on its `AccessPopup` hotspot) | `ws` | reached through the Jetson |
+
+- **Tailscale** gives the Jetson a fixed address on any network (campus Wi-Fi changes its IP and blocks `.local`
+  names). Install Tailscale on your own laptop and log in to the same Tailscale account to reach it (ask the
+  account owner for access). SSH and Tailscale start at boot, so you only need to power the Jetson on; no login
+  at a monitor is needed.
+- Laptop `~/.ssh/config`:
+  ```
+  Host jetson
+      HostName 100.104.194.27
+      User admin
+  Host ugv-pi
+      HostName 10.0.0.1
+      User ws
+      ProxyJump jetson
+  ```
+- The cable link is the NetworkManager connection `ugv-pi-link` on the Jetson (10.0.0.2/24). A watchdog service
+  (`ugv-link-watch.service`) re-negotiates the link if the Jetson's r8168 ethernet gets stuck.
+- Wi-Fi priority on the Jetson: `WIFI-UCU` autoconnect priority 10, `AccessPopup` autoconnect off. (Before that
+  it joined the Pi's hotspot at boot and was unreachable.)
+- **Power mode:** set MAXN_SUPER (top-bar power menu or `nvpmodel`); check with `nvpmodel -q`. After one boot it
+  was in 25W mode. The Jetson also runs from the robot battery.
+- Software on the Jetson: `~/ugv` (same code as git) with `~/ugv/venv` (CUDA torch 2.14.1, ultralytics, CLIP,
+  OpenCV, pyzmq). No pandas there; use plain `csv`.
+- **Physical problem:** the Jetson is mounted in front of the camera and blocks part of the view. Move it.
+
+### 25.2 Pi notes
+
+- **The Pi has no internet, so its clock is wrong** (it was a month behind). Wall-clock times across Pi and Jetson are
+  wrong until you set it. The latency log uses the Pi's own monotonic clock, so it is fine either way. From the
+  laptop:
+  ```
+  ssh jetson 'ssh ws@10.0.0.1 "sudo -n date -u -s $(date -u +%Y-%m-%dT%H:%M:%S)"'
+  ```
+- Start the bridge (it does not start at boot):
+  ```
+  ssh ugv-pi
+  pkill -f app.py
+  nohup ~/ugv_rpi/ugv-env/bin/python ~/robot_bridge.py --serial /dev/ttyAMA0 > ~/bridge.log 2>&1 &
+  ```
+  **Gotcha:** `pkill -f app.py` inside `ssh host '...'` kills the SSH command itself (its own command line contains
+  "app.py"). Run it in an interactive shell as above, or use `pkill -f "[a]pp.py"`.
+- The bridge **overwrites** `~/latency_log.csv` on every start. Copy it after each run:
+  `scp -o ProxyJump=jetson ws@10.0.0.1:latency_log.csv runs/latency/<name>.csv`
+- The bridge caps track speed at 0.25 m/s (`--max-speed`), so `laptop_approach.py --max-speed 0.5` still drives at 0.25.
+- `pan_fb` / `tilt_fb` read +-180 -- the known ESP32 quirk (section 9), ignored by the code.
+
+### 25.3 How to run on the robot (Jetson)
+
+Terminal 1 (on the Jetson):
+```
+ssh jetson
+cd ~/ugv
+# 1) check the lock without driving
+venv/bin/python laptop_approach.py --robot 10.0.0.1 --prompt "a red backpack" --headless --view-port 5560 --no-drive --log runs/live_nodrive.csv
+# 2) drive
+venv/bin/python laptop_approach.py --robot 10.0.0.1 --prompt "a red backpack" --headless --view-port 5560 --max-speed 0.2 --max-turn 0.05 --arrive-dist 0.55 --log runs/live_drive.csv
+# gimbal tracking only, V1/V2/V3
+venv/bin/python track.py --robot 10.0.0.1 --prompt "a person" --variant v3 --headless --view-port 5560 --log runs/track_v3.csv
+```
+Terminal 2 (**on the laptop itself, not in the SSH session**; the Jetson session has no display and `view.py`
+crashes there with a Qt "could not connect to display" error):
+```
+cd ~/ugv && venv/bin/python view.py --host 100.104.194.27
+```
+Keys in the view window: SPACE pause/resume driving, `c` stop + centre + hold, `q` stop and quit. Ctrl+C in
+terminal 1 also stops the tracks. If commands stop arriving, the Pi stops the tracks within 1.5 s.
+
+### 25.4 Measured on the Jetson
+
+| What | Value |
+|---|---|
+| Detector, full frame (`yolov8s-worldv2`, GPU) | 32 ms median (laptop CPU: 102 ms) |
+| Detector, search mode with 2x2 zoom tiles | ~125 ms |
+| `laptop_approach.py` loop, camera-only run | 16 Hz (camera streams 20 fps, 47 KB JPEGs over the cable) |
+| **End-to-end latency, capture -> command at the Pi** | **median 42.7 ms, p95 52.8 ms** (954 commands; one 9 s outlier = model warm-up) |
+| Template tracker GPU vs CPU (`trk_compare.py`), small / medium / large box | 9.8 / 18.3 / 20.0 ms vs 10.4 / 34.1 / 44.9 ms, same box in 228/228 cases |
+| CLIP colour check, 4 boxes | ~57 ms on GPU (460 ms on the Jetson CPU) |
+
+Log: `runs/latency/approach_nodrive_1208.csv`. The tracker can run while the detector thread also uses the GPU,
+so in `track.py` it measured ~22 ms for a person-sized box.
+
+### 25.5 `track.py` -- V1 / V2 / V3 in one script
+
+`track.py --variant v1|v2|v3` (gimbal only, no driving). All three share the detector, the threads and the log
+format, so the comparison is fair.
+
+- **V1**: the control law of `laptop_v1.py` -- each detection moves the gimbal by `gain` x error, with settle gating.
+- **V2**: detector in its own thread; the template tracker (`tracker.py`, GPU) on **every** frame; PID every frame on
+  (target direction - current command). The target direction = estimated real gimbal angle at capture time + angle
+  of the box in the image. The bridge only echoes the *commanded* angle (the servo needs ~0.3-0.5 s), so
+  `GimbalModel` estimates the real angle with a rate-limited servo model (`--servo-dps 200 --servo-delay 0.05`,
+  **not yet measured on the real gimbal**).
+- **V3**: V2 + constant-velocity Kalman filter per axis with **delay compensation**: a late detection is applied at
+  its capture time and the tracker measurements after it are replayed up to now; the command leads the target by
+  `--lead 0.15` s with velocity feedforward.
+- Safety logic (all learned the hard way in the simulator, see 25.7): measurements that jump farther than the target
+  can move (`--assoc-deg 12` + `--max-target-dps 90` x age of the reference) are rejected; after 3 rejected
+  measurements in a row the Kalman filter re-initialises (no "gate lock-out"); without measurements V3 extrapolates at most
+  `--coast-s 0.3` s and then holds; the lock is dropped after `--lost-s` (scaled up for slow detectors).
+- `--det-fps` / `--det-extra-ms` slow the detector on purpose (detector-rate study, slower devices).
+- Log columns: `src` (det/trk), `meas_*` (measured direction), `est_*` (Kalman), `real_*` (servo model), `cmd_*`,
+  `det_age_ms` (how old a detection is when it arrives), `det_ms`, `trk_ms`, `loop_ms`.
+
+### 25.6 Closed-loop simulator and results
+
+`replay_bridge.py --sim` now has `--motion sine:AMP:PERIOD` / `step:AMP:PERIOD` (the target moves), `--servo-delay`,
+and `--target-u` + `--gt-log` (per-frame ground truth: true target direction minus where the camera points).
+`eval/sim_track.py` runs every variant x detector rate, waits for the model, runs the simulator and scores it:
+
+```
+cd ~/ugv && venv/bin/python eval/sim_track.py --rates 1,2,5,0 --motion sine:20:6       # on the Jetson, ~10 min
+```
+
+The scene is `rec/S1_seq04` frame 0 with the prompt "a person" (one clean detection, score 0.74-0.80; for "a dark box"
+the detector prefers the white box at 0.33 vs 0.19, which tests wrong locks -- V4's job -- not control).
+`track.py --sim-camera` uses the simulator's linear camera model so the score measures control, not lens-model mismatch.
+
+Mean absolute pointing error (deg), lower is better; sine 20 deg / 6 s = up to 21 deg/s, sine 30 deg / 3 s = up to 63 deg/s:
+
+| Motion | Detector | V1 | V2 | V3 |
+|---|---|---|---|---|
+| slow sine | 1 Hz | 12.9 | 2.07 | **1.43** |
+| slow sine | 2 Hz | 7.0 | 2.10 | **1.41** |
+| slow sine | 5 Hz | 6.3 | 2.07 | **1.45** |
+| slow sine | full (~20 Hz) | 4.0 | 2.06 | **1.44** |
+| fast sine | 2 Hz | 19.7 | 9.1 | **4.9** |
+| fast sine | 5 Hz | 27.9 | 6.0 | **4.8** |
+| fast sine | full | 13.2 | 6.0 | **4.8** |
+
+Takeaways: V1 depends heavily on the detector rate (it moves only on detections); V2/V3 hardly do (the tracker
+fills the gaps), 2-6x better than V1 (most at low detector rates). V3's Kalman lead cuts the error by another
+~30% (slow) / 20-45% (fast).
+
+**Caveats -- re-run before quoting these on slides:**
+- V1/V2 numbers come from the run before the last `track.py` fix (stale-reference gating, 25.7 item 4); V3 from the run
+  after the Kalman fix but also before that last fix. The final code was only re-checked on 2 runs (slow sine, 1 Hz: V1
+  10.8, V2 2.06 -- same as before); the full re-run was stopped. Run the command above for all motions:
+  `--motion sine:20:6`, `--motion sine:30:3`, and `--rates 2,0 --motion sine:30:3 --extra "--det-extra-ms 300"`.
+- Fast sine at 1 Hz and the slow-detector case (+300 ms) were broken before that fix and have no valid numbers yet.
+- The simulator does pan only (`--no-tilt`), one still image, linear camera, ideal servo. Real-robot runs are needed:
+  `track.py` with each variant while someone walks slowly back and forth in front of the robot (not done yet).
+- The step test (target teleports 30 deg) mostly measures the deliberate "impossible jump -> wait ~1 s -> re-lock" rule.
+
+Results: `runs/sim/*/summary.json`, per-run logs next to them (`*_gt.csv` ground truth, `*_track.csv`).
+
+### 25.7 Bugs found and fixed today
+
+1. **Tracker "perfect match" on flat areas** (`tracker.py`). In a flat image area (white wall, the simulator's grey) the
+   normalised correlation is 0/0 and the GPU version returned score 1.000. The tracker locked onto the empty area, the
+   gimbal turned to it, the area stayed there -> the gimbal ran away (to 98 deg). Now matches need texture
+   (`min_std=4` grey levels). Also used by `laptop_approach.py`. CPU path: only the best match is checked (if it
+   is flat, the frame counts as a miss).
+2. **Kalman gate lock-out** (V3). With low process noise the filter fell behind a fast target, then rejected every
+   measurement as an outlier and coasted away on a stale velocity. Fix: re-init after 3 rejections; `--kf-q`
+   raised 400 -> 20000 (tuned in the simulator: higher was better for slow and fast motion).
+3. **Simulator scoring bias**: the ground truth measured from the image centre (320 px), `track.py` aimed at the
+   calibrated optical centre (330.6 px) through the lens model -> a constant ~2.5 deg "error" in every variant.
+   Fixed with `--sim-camera`.
+4. **Stale reference after a late detection** (V2 and V3). A detection 3 frames old reset the target position to where
+   it was then; at 63 deg/s the fresh tracker positions were ~10 deg away and the jump gate rejected all of them. V2 stalled,
+   V3 coasted away. Fix: the gate grows with the age of the reference; if the tracker agreed with the detection on that
+   frame, only the template is refreshed and the newer tracker position is kept; V3 coasts at most 0.3 s.
+5. **Search used frames taken while the camera was still moving** (`laptop_approach.py`). The settle wait after a
+   search move was only a time estimate (0.15 s + move / 200 deg/s). Now, after that wait, the script also compares two
+   consecutive frames (phase correlation on 160x120 grey, ~1 ms) and uses the frame only when the whole image moved
+   less than `--steady-px 2` px. Flat images (no texture) skip the check; after `--steady-timeout 1.0` s it uses the frame
+   anyway and prints `image not steady ... using it` (if that appears often, the gimbal wobbles: try
+   `--gimbal-acc 50`). Simulator test with a slow servo: the old wait accepted frames still moving 8-10 px/frame; the new
+   check rejected them after all 10 search moves. Not yet seen on the robot -- the `steady_px` log column will show the real
+   settle behaviour.
+
+### 25.8 Robot runs today
+
+| Run | What | Result |
+|---|---|---|
+| `nodrive_1208` | camera only, "a computer mouse", robot on the desk | whole chain works at 16 Hz, tracks 0. **Locked the black power adapter** (score 0.06-0.08) instead of the mouse and called it ARRIVED (fills 55% of the frame) -- detector false positive, the known weak point. |
+| `live_drive1` | driving, target a person, max 0.12 m/s | started 2.8 m away, tracked (TRACK 651 frames), stopped at **0.72 m** (closest measured 0.52 m), a few short LOST moments. **First successful approach on the robot.** |
+| `live_drive2` | driving, max-speed 0.5 (capped to 0.25 by the bridge) | prompt was a person's name, which YOLO-World cannot detect -> searched the whole 65 s. This run showed the search using frames taken mid-move (fixed, 25.7 item 5). |
+
+Logs: `runs/nodrive_1208.csv`, `runs/live_drive1.csv`, `runs/live_drive2.csv`.
+
+Prompt tips from today: describe objects by colour + class ("a red backpack", "a red chair"); names of people do not
+work; avoid small dark objects (a mouse becomes "the black power adapter").
+
+### 25.9 Next steps
+
+1. Re-run the simulator sweep with the final `track.py` (25.6) and update the table.
+2. Robot runs of `track.py` V1/V2/V3 with a moving target (person walking slowly sideways, 2-3 m away), 3 runs each;
+   compare the spread of the target around the image centre and the time it stays in view.
+3. Measure the real gimbal (speed, delay, wobble) from the `steady_px` column / frame differences and set
+   `--servo-dps` / `--servo-delay` in `track.py` (currently guesses).
+4. Approach success rate at 2/4/6 m with the steady-frame search; then try `--max-speed 0.2`.
+5. Move the Jetson out of the camera's view.
+6. V4 (identity check) -- the adapter-vs-mouse lock shows why it is needed.

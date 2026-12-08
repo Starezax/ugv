@@ -1,0 +1,590 @@
+"""
+track.py -- keeps the Pan-Tilt camera on a text-described object. One script, three variants (proposal V1-V3),
+same detector, threads and log format, so the comparison is fair:
+
+  V1  gimbal driven directly by the latest detection, settle gating (the control law of laptop_v1.py).
+  V2  + detector in its own thread, template tracker (tracker.py) on EVERY frame between detections,
+      PID on the angle error every frame.
+  V3  + Kalman filter (constant velocity, per axis) on the target bearing, with delay compensation: a late
+      detection is applied at its capture time and the tracker measurements after it are replayed up to now;
+      the command leads the target by the control latency (velocity feedforward).
+
+Angles: everything is in gimbal-command degrees (pan right +, tilt up +). The bridge echoes the COMMANDED angle in
+every frame header, but the servo needs ~0.3-0.5 s to get there (and the ESP32 feedback is unusable, HANDOVER 9),
+so V2/V3 estimate the real angle at capture time with a rate-limited servo model (GimbalModel). The target bearing
+is then  real angle at capture + angle of the box centre in the image  -- an absolute direction, which does not
+change when the gimbal moves. V1 keeps the old  commanded angle + error  with settle gating (the baseline).
+
+  python track.py --robot 10.0.0.1 --prompt "a red backpack" --variant v3 --headless --view-port 5560
+  python track.py --robot 127.0.0.1 --prompt "a dark box" --variant v2 --det-fps 2 --no-tilt   (replay_bridge --sim)
+
+--det-fps / --det-extra-ms slow the detector down on purpose (detector-rate study: 1, 2, 5, 10 Hz, or a slower
+device). Stop with Ctrl+C, q in the window / view.py, or --duration.
+"""
+import os
+
+os.environ.setdefault("YOLO_OFFLINE", "true")
+print("[0/3] importing libraries...", flush=True)
+import argparse
+import csv
+import json
+import math
+import queue
+import threading
+import time
+from collections import deque
+
+import cv2
+import numpy as np
+import zmq
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--robot", required=True)
+ap.add_argument("--prompt", required=True)
+ap.add_argument("--variant", choices=["v1", "v2", "v3"], default="v3")
+ap.add_argument("--model", default="yolov8s-worldv2.pt")
+ap.add_argument("--conf", type=float, default=0.10, help="detector threshold")
+ap.add_argument("--acquire-conf", type=float, default=0.15, help="score needed for a first lock")
+ap.add_argument("--assoc-deg", type=float, default=12.0,
+                help="once locked, a detection must be within this angle of the expected target direction")
+ap.add_argument("--max-target-dps", type=float, default=90.0,
+                help="fastest target motion we believe in, deg/s: the association gate grows by this times the age "
+                     "of the reference position")
+ap.add_argument("--coast-s", type=float, default=0.3,
+                help="V3: without measurements, extrapolate the estimated velocity at most this long, then hold")
+ap.add_argument("--det-fps", type=float, default=0.0, help="max detector rate, Hz (0 = as fast as it can)")
+ap.add_argument("--det-extra-ms", type=float, default=0.0, help="extra detector latency, ms (simulate a slower device)")
+ap.add_argument("--calib", default="calib.npz")
+ap.add_argument("--hfov", type=float, default=65.0, help="used only if calib.npz is missing")
+ap.add_argument("--pan-sign", type=float, default=1.0)
+ap.add_argument("--tilt-sign", type=float, default=1.0)
+ap.add_argument("--no-tilt", action="store_true", help="pan only (replay_bridge --sim does not simulate tilt)")
+ap.add_argument("--sim-camera", action="store_true",
+                help="use replay_bridge --sim's camera model (linear 273 px/rad around the image centre, no lens "
+                     "distortion) instead of calib.npz, so simulator scores measure control, not model mismatch")
+ap.add_argument("--deadband", type=float, default=1.0, help="deg")
+ap.add_argument("--lost-s", type=float, default=1.0, help="drop the lock after this long without any measurement")
+# V1
+ap.add_argument("--gain", type=float, default=0.8, help="V1: fraction of the error corrected per detection")
+ap.add_argument("--settle", type=float, default=0.15, help="V1: s to wait after a move")
+ap.add_argument("--settle-dps", type=float, default=200.0, help="V1: + |move| / this")
+ap.add_argument("--settle-timeout", type=float, default=1.5)
+# servo model (V2/V3)
+ap.add_argument("--servo-dps", type=float, default=200.0, help="assumed gimbal speed, deg/s")
+ap.add_argument("--servo-delay", type=float, default=0.05, help="s from the header echo to the servo starting")
+# V2/V3 tracker + PID
+ap.add_argument("--trk-score", type=float, default=0.6)
+ap.add_argument("--trk-max-s", type=float, default=3.0, help="trust the tracker alone at most this long after a detection")
+ap.add_argument("--kp", type=float, default=0.5, help="per frame, fraction of the error")
+ap.add_argument("--ki", type=float, default=0.5, help="1/s")
+ap.add_argument("--kd", type=float, default=0.0, help="s")
+ap.add_argument("--i-max", type=float, default=10.0, help="deg*s, integral clamp")
+ap.add_argument("--max-step", type=float, default=15.0, help="max command change per frame, deg")
+# V3 Kalman
+ap.add_argument("--kf-q", type=float, default=20000.0, help="process noise: target angular acceleration, (deg/s^2)^2")
+ap.add_argument("--kf-r-trk", type=float, default=1.0, help="tracker measurement noise, deg^2")
+ap.add_argument("--kf-r-det", type=float, default=0.5, help="detector measurement noise, deg^2")
+ap.add_argument("--kf-gate", type=float, default=16.0, help="reject measurements with Mahalanobis^2 above this")
+ap.add_argument("--lead", type=float, default=0.15, help="V3: command leads the target by this much, s")
+ap.add_argument("--max-vel", type=float, default=120.0, help="V3: cap on the estimated target speed, deg/s")
+# output
+ap.add_argument("--log", default="track_log.csv")
+ap.add_argument("--headless", action="store_true")
+ap.add_argument("--view-port", type=int, default=0, help="publish annotated video for view.py (keys on port+1)")
+ap.add_argument("--duration", type=float, default=0.0)
+args = ap.parse_args()
+V = int(args.variant[1])
+if args.det_fps > 0:          # with a slow detector, don't drop the lock between two detections
+    args.lost_s = max(args.lost_s, 2.5 / args.det_fps)
+    args.trk_max_s = max(args.trk_max_s, 3.0 / args.det_fps)
+
+# ---------------- camera model ----------------
+K = dist = None
+if os.path.exists(args.calib) and not args.sim_camera:
+    d = np.load(args.calib)
+    K, dist = d["K"], d["dist"]
+
+
+def cam_params(w, h):
+    if args.sim_camera:
+        return 273.0, 273.0, w / 2, h / 2
+    if K is not None:
+        return K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    f = (w / 2) / math.tan(math.radians(args.hfov / 2))
+    return f, f, w / 2, h / 2
+
+
+def pixel_to_angles(u, v, fx, fy, cx, cy):
+    """deg from the optical axis; lens distortion removed first (the lens is ~100 deg wide)."""
+    if args.sim_camera:
+        return math.degrees((u - cx) / fx), math.degrees((v - cy) / fy)
+    if K is not None:
+        x, y = cv2.undistortPoints(np.array([[[u, v]]], np.float64), K, dist)[0, 0]
+    else:
+        x, y = (u - cx) / fx, (v - cy) / fy
+    return math.degrees(math.atan(x)), math.degrees(math.atan(y))
+
+
+def box_bearing(box, real, cam):
+    """box in a frame taken at gimbal angle `real` -> absolute (pan, tilt) direction of its centre."""
+    ex, ey = pixel_to_angles((box[0] + box[2]) / 2, (box[1] + box[3]) / 2, *cam)
+    return real[0] + args.pan_sign * ex, real[1] - args.tilt_sign * ey
+
+
+def shift_box(box, real_from, real_to, cam):
+    """where a static object's box moves when the gimbal turns from real_from to real_to (pinhole, small angles)."""
+    du = -(real_to[0] - real_from[0]) / args.pan_sign * cam[0] * math.pi / 180
+    dv = (real_to[1] - real_from[1]) / args.tilt_sign * cam[1] * math.pi / 180
+    return [box[0] + du, box[1] + dv, box[2] + du, box[3] + dv]
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+class GimbalModel:
+    """Real gimbal angle from the commanded angles echoed in the headers: the servo starts `delay` s after the
+    command shows up and turns at `dps` deg/s. Times are the Pi's capture clock."""
+
+    def __init__(self, dps, delay):
+        self.dps, self.delay = dps, delay
+        self.real, self.t = None, None
+        self.cmds = deque(maxlen=200)          # (t first seen, pan, tilt)
+
+    def update(self, t, pan_cmd, tilt_cmd):
+        if self.real is None:
+            self.real, self.t = [pan_cmd, tilt_cmd], t
+            self.cmds.append((t, pan_cmd, tilt_cmd))
+            return tuple(self.real)
+        if (pan_cmd, tilt_cmd) != self.cmds[-1][1:]:
+            self.cmds.append((t, pan_cmd, tilt_cmd))
+        active = self.cmds[0][1:]
+        for tc, p, q in self.cmds:
+            if tc <= t - self.delay:
+                active = (p, q)
+        step = self.dps * max(0.0, t - self.t)
+        for i in (0, 1):
+            self.real[i] += clamp(active[i] - self.real[i], -step, step)
+        self.t = t
+        return tuple(self.real)
+
+    def moving(self):
+        return any(abs(a - b) > 0.5 for a, b in zip(self.cmds[-1][1:], self.real))
+
+
+class KF1D:
+    """Constant-velocity Kalman filter for one angle, x = [angle, rate]."""
+
+    def __init__(self, q, gate):
+        self.q, self.gate = q, gate
+        self.x = self.P = None
+        self.rejects = 0
+
+    def init(self, z, r):
+        self.x = np.array([z, 0.0])
+        self.P = np.diag([r, 50.0 ** 2])
+
+    def predict(self, dt):
+        F = np.array([[1.0, dt], [0.0, 1.0]])
+        Q = self.q * np.array([[dt ** 4 / 4, dt ** 3 / 2], [dt ** 3 / 2, dt ** 2]])
+        self.x = F @ self.x
+        self.x[1] = clamp(self.x[1], -args.max_vel, args.max_vel)
+        self.P = F @ self.P @ F.T + Q
+
+    def update(self, z, r):
+        s = self.P[0, 0] + r
+        y = z - self.x[0]
+        if y * y / s > self.gate:
+            # gate lock-out guard: if the model fell behind (e.g. a sudden manoeuvre), every measurement looks
+            # like an outlier and the filter would coast away on a stale velocity. A few in a row = trust them.
+            self.rejects += 1
+            if self.rejects >= 3:
+                self.init(z, r)
+                self.rejects = 0
+            return False
+        self.rejects = 0
+        k = self.P[:, 0] / s
+        self.x = self.x + k * y
+        self.P = self.P - np.outer(k, self.P[0, :])
+        return True
+
+
+class Fusion:
+    """V3: pan + tilt KF with a history so late detections are applied at their capture time and replayed."""
+
+    def __init__(self):
+        self.f = [KF1D(args.kf_q, args.kf_gate), KF1D(args.kf_q, args.kf_gate)]
+        self.t = None
+        self.hist = deque(maxlen=120)     # per frame: dict(t, z_trk, z_det, state_after)
+
+    def ready(self):
+        return self.t is not None
+
+    def reset(self):
+        self.__init__()
+
+    def _snap(self):
+        return [(k.x.copy(), k.P.copy()) for k in self.f], self.t
+
+    def _load(self, snap):
+        for k, (x, P) in zip(self.f, snap[0]):
+            k.x, k.P = x.copy(), P.copy()
+        self.t = snap[1]
+
+    def _apply(self, t, z_trk, z_det):
+        if self.t is None:
+            z0, r0 = (z_det, args.kf_r_det) if z_det is not None else (z_trk, args.kf_r_trk)
+            if z0 is None:
+                return
+            for k, z in zip(self.f, z0):
+                k.init(z, r0)
+            self.t = t
+            return
+        dt = t - self.t
+        for k in self.f:
+            k.predict(dt)
+        self.t = t
+        for z, r in ((z_trk, args.kf_r_trk), (z_det, args.kf_r_det)):
+            if z is not None:
+                for k, zi in zip(self.f, z):
+                    k.update(zi, r)
+
+    def step(self, t, z_trk):
+        """new frame at capture time t with an optional tracker measurement."""
+        self._apply(t, z_trk, None)
+        self.hist.append({"t": t, "z_trk": z_trk, "z_det": None, "snap": self._snap()})
+
+    def late_detection(self, t_det, z_det):
+        """detection of the frame captured at t_det: roll back to just before it, apply, replay to now."""
+        idx = next((i for i, h in enumerate(self.hist) if abs(h["t"] - t_det) < 1e-6), None)
+        if idx is None:                                # frame too old or before the filter started
+            if self.t is None:
+                self._apply(t_det, None, z_det)
+                self.hist.append({"t": t_det, "z_trk": None, "z_det": z_det, "snap": self._snap()})
+            elif t_det >= self.t:
+                self._apply(t_det, None, z_det)
+            return
+        if idx == 0:
+            self.f = [KF1D(args.kf_q, args.kf_gate), KF1D(args.kf_q, args.kf_gate)]
+            self.t = None
+        else:
+            self._load(self.hist[idx - 1]["snap"])
+        self.hist[idx]["z_det"] = z_det
+        for h in list(self.hist)[idx:]:
+            self._apply(h["t"], h["z_trk"], h["z_det"])
+            h["snap"] = self._snap()
+
+    def predict_at(self, t):
+        return [k.x[0] + k.x[1] * (t - self.t) for k in self.f], [k.x[1] for k in self.f]
+
+
+# ---------------- detector thread ----------------
+class DetectorThread(threading.Thread):
+    """Runs the detector on the newest submitted frame; results come back with the frame's capture info."""
+
+    def __init__(self, det):
+        super().__init__(daemon=True)
+        self.det, self.lock, self.ev = det, threading.Lock(), threading.Event()
+        self.job, self.out = None, queue.Queue()
+
+    def submit(self, frame, info):
+        with self.lock:
+            self.job = (frame, info)
+        self.ev.set()
+
+    def run(self):
+        t_last = 0.0
+        while True:
+            self.ev.wait()
+            if args.det_fps > 0:
+                time.sleep(max(0.0, t_last + 1.0 / args.det_fps - time.monotonic()))
+            with self.lock:
+                frame, info = self.job
+                self.ev.clear()
+            t_last = time.monotonic()
+            t0 = time.perf_counter()
+            dets = self.det(frame, mode="full")
+            if args.det_extra_ms > 0:
+                time.sleep(args.det_extra_ms / 1000.0)
+            self.out.put((frame, info, dets, (time.perf_counter() - t0) * 1000.0))
+
+
+# ---------------- setup ----------------
+ctx = zmq.Context()
+sub = ctx.socket(zmq.SUB)
+sub.setsockopt(zmq.CONFLATE, 1)
+sub.setsockopt(zmq.SUBSCRIBE, b"")
+sub.connect(f"tcp://{args.robot}:5555")
+push = ctx.socket(zmq.PUSH)
+push.connect(f"tcp://{args.robot}:5556")
+view_pub = view_keys = None
+if args.view_port:
+    view_pub = ctx.socket(zmq.PUB)
+    view_pub.setsockopt(zmq.SNDHWM, 2)
+    view_pub.bind(f"tcp://*:{args.view_port}")
+    view_keys = ctx.socket(zmq.PULL)
+    view_keys.bind(f"tcp://*:{args.view_port + 1}")
+    print(f"viewer stream on tcp://*:{args.view_port}", flush=True)
+
+print("[1/3] loading model...", flush=True)
+from detector import TextDetector  # noqa: E402  (after the prints: importing torch takes a while)
+
+detector = TextDetector(args.prompt, model=args.model, conf=args.conf)
+detector(np.zeros((480, 640, 3), np.uint8))          # warm-up (CUDA context, kernels)
+dthread = DetectorThread(detector)
+dthread.start()
+tracker = None
+if V >= 2:
+    from tracker import TemplateTracker
+    tracker = TemplateTracker(min_score=args.trk_score)
+    print("tracker backend:", tracker.backend, flush=True)
+fusion = Fusion() if V == 3 else None
+gimbal = GimbalModel(args.servo_dps, args.servo_delay)
+print(f"[2/3] {args.variant} ready, waiting for frames from {args.robot}", flush=True)
+
+log_f = open(args.log, "w", newline="")
+log = csv.writer(log_f)
+log.writerow(["frame_id", "t_capture", "variant", "locked", "src", "u", "v", "meas_pan", "meas_tilt",
+              "est_pan", "est_tilt", "est_vpan", "real_pan", "real_tilt", "cmd_pan", "cmd_tilt", "sent",
+              "det_frame", "det_age_ms", "det_ms", "trk_ms", "trk_score", "loop_ms", "conf"])
+
+cmd = None                 # last command we sent (pan, tilt)
+lock = None                # dict(box, box_real, t_det, t_meas) while locked
+pending = None             # V1 settle gating
+integ, e_prev = [0.0, 0.0], [0.0, 0.0]
+t_prev_frame = None
+paused = False
+t_start = time.monotonic()
+first = True
+
+
+def send(hdr, pan, tilt):
+    pan, tilt = clamp(pan, -180.0, 180.0), clamp(tilt, -30.0, 90.0)
+    if args.no_tilt:
+        tilt = hdr["tilt_cmd"]
+    push.send_json({"frame_id": hdr["frame_id"], "t_capture": hdr["t_capture"], "pan": pan, "tilt": tilt,
+                    "spd": 0, "acc": 0})
+    return [pan, tilt]
+
+
+def gate_deg(age_s):
+    return args.assoc_deg + args.max_target_dps * abs(age_s)
+
+
+def pick(dets, frame_real, cam, expect, gate=None):
+    """detection to use: nearest to the expected direction when locked, else the best one above acquire-conf."""
+    best, best_d = None, None
+    for dd in dets:
+        b = box_bearing(dd, frame_real, cam)
+        if expect is None:
+            if dd[4] >= args.acquire_conf and (best is None or dd[4] > best[0][4]):
+                best = (dd, b)
+        else:
+            d_ang = math.hypot(b[0] - expect[0], 0 if args.no_tilt else b[1] - expect[1])
+            if d_ang < (gate or args.assoc_deg) and (best_d is None or d_ang < best_d):
+                best, best_d = (dd, b), d_ang
+    return best
+
+
+try:
+    while True:
+        if args.duration and time.monotonic() - t_start > args.duration:
+            break
+        if not sub.poll(2000):
+            print("no frames for 2 s", flush=True)
+            continue
+        t_loop = time.perf_counter()
+        hdr_b, jpg = sub.recv().split(b"\n", 1)
+        hdr = json.loads(hdr_b)
+        frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        h, w = frame.shape[:2]
+        cam = cam_params(w, h)
+        t = hdr["t_capture"]
+        real = gimbal.update(t, hdr["pan_cmd"], hdr["tilt_cmd"])
+        if first:
+            cmd = [hdr["pan_cmd"], hdr["tilt_cmd"]]
+            print(f"[3/3] receiving frames {w}x{h}", flush=True)
+            first = False
+        dt = (t - t_prev_frame) if t_prev_frame is not None else 0.05
+        t_prev_frame = t
+
+        # V1 settle gating (same as laptop_v1.py)
+        if pending is not None:
+            if pending["t_applied"] is None and abs(hdr["pan_cmd"] - pending["pan"]) < 0.05 \
+                    and abs(hdr["tilt_cmd"] - pending["tilt"]) < 0.05:
+                pending["t_applied"] = t
+            if pending["t_applied"] is not None and t - pending["t_applied"] >= pending["settle"]:
+                pending = None
+            elif time.monotonic() - pending["t_sent"] > args.settle_timeout:
+                pending = None
+
+        dthread.submit(frame, {"frame_id": hdr["frame_id"], "t": t, "hdr": hdr, "real": real})
+
+        src, z_meas, z_det_now, box_now = "", None, None, None
+        det_frame = det_age = det_ms = trk_ms = trk_score = conf = None
+        sent = 0
+
+        # ---- detections that finished since the last frame ----
+        while not dthread.out.empty():
+            dframe, info, dets, det_ms = dthread.out.get()
+            det_frame, det_age = info["frame_id"], (t - info["t"]) * 1000.0
+            gate = None
+            if lock is None:
+                expect = None
+            elif fusion is not None and fusion.ready():
+                expect = fusion.predict_at(info["t"])[0]
+            else:
+                expect = box_bearing(lock["box"], lock["box_real"], cam)
+                gate = gate_deg(lock.get("box_t", info["t"]) - info["t"])
+            p = pick(dets, info["real"] if V >= 2 else (info["hdr"]["pan_cmd"], info["hdr"]["tilt_cmd"]),
+                     cam, expect, gate)
+            if p is None:
+                continue
+            dd, zb = p
+            conf = dd[4]
+            if lock is None:
+                lock = {"t_det": info["t"], "t_meas": info["t"], "trk_hist": deque(maxlen=60)}
+                integ = [0.0, 0.0]
+                print(f"LOCK conf {conf:.2f} at pan {zb[0]:.1f} tilt {zb[1]:.1f}", flush=True)
+            lock["t_det"] = info["t"]
+            lock["t_meas"] = max(lock["t_meas"], info["t"])
+            if V == 1:
+                lock["box"], lock["box_real"] = dd[:4], (info["hdr"]["pan_cmd"], info["hdr"]["tilt_cmd"])
+                lock["box_t"] = info["t"]
+                src, box_now = "det", dd[:4]
+                ex, ey = pixel_to_angles((dd[0] + dd[2]) / 2, (dd[1] + dd[3]) / 2, *cam)
+                hp, ht = info["hdr"]["pan_cmd"], info["hdr"]["tilt_cmd"]
+                new = [hp + (args.pan_sign * args.gain * ex if abs(ex) > args.deadband else 0.0),
+                       ht - (args.tilt_sign * args.gain * ey if abs(ey) > args.deadband else 0.0)]
+                if not paused and pending is None and new != [hp, ht]:
+                    cmd = send(hdr, *new)
+                    sent = 1
+                    move = max(abs(cmd[0] - hdr["pan_cmd"]), abs(cmd[1] - hdr["tilt_cmd"]))
+                    pending = {"pan": cmd[0], "tilt": cmd[1], "settle": args.settle + move / args.settle_dps,
+                               "t_sent": time.monotonic(), "t_applied": None}
+                z_meas = zb
+            else:
+                tracker.init(dframe, dd[:4])        # fresh appearance from the detected frame
+                # the detection is a few frames old. If the tracker agreed with it on that frame, keep following
+                # the tracker's (newer) position; only if it had drifted or had nothing, jump back to the detection.
+                z_then = next((z for tt, z in lock["trk_hist"] if abs(tt - info["t"]) < 1e-6), None)
+                agree = z_then is not None and math.hypot(z_then[0] - zb[0],
+                                                          0 if args.no_tilt else z_then[1] - zb[1]) < 3.0
+                if not agree or "box" not in lock:
+                    lock["box"], lock["box_real"], lock["box_t"] = dd[:4], info["real"], info["t"]
+                z_det_now = zb
+                if fusion is not None:
+                    fusion.late_detection(info["t"], zb)
+
+        # ---- V2/V3: tracker on this frame ----
+        z_trk = None
+        if V >= 2 and lock is not None and tracker.tmpl is not None and t - lock["t_det"] <= args.trk_max_s:
+            around = shift_box(lock["box"], lock["box_real"], real, cam)
+            t0 = time.perf_counter()
+            b, trk_score = tracker.update(frame, around=around)
+            trk_ms = (time.perf_counter() - t0) * 1000.0
+            if b is not None:
+                z_new = box_bearing(b, real, cam)
+                z_old = box_bearing(lock["box"], lock["box_real"], cam)
+                jump = math.hypot(z_new[0] - z_old[0], 0 if args.no_tilt else z_new[1] - z_old[1])
+                if jump <= gate_deg(t - lock.get("box_t", t)):   # farther than the target can move: false match
+                    z_trk = z_new
+                    lock["box"], lock["box_real"], lock["box_t"], lock["t_meas"] = b, real, t, t
+                    lock["trk_hist"].append((t, z_new))
+                    src, box_now = "trk", b
+        if V >= 2:
+            if z_trk is not None:
+                z_meas = z_trk
+            elif z_det_now is not None:
+                z_meas, src = z_det_now, "det"
+        if fusion is not None and lock is not None:
+            fusion.step(t, z_trk)
+
+        # ---- lost? ----
+        if lock is not None and t - lock["t_meas"] > args.lost_s:
+            print(f"LOST (no measurement for {t - lock['t_meas']:.1f} s), holding", flush=True)
+            lock = None
+            integ = [0.0, 0.0]
+            if tracker is not None:
+                tracker.reset()
+            if fusion is not None:
+                fusion.reset()
+
+        # ---- V2/V3 control: PID on (target direction - command), every frame ----
+        est, vel = None, [0.0, 0.0]
+        if V >= 2 and lock is not None:
+            target = None
+            if V == 3 and fusion.ready():
+                coasting = t - lock["t_meas"] > args.coast_s
+                est, vel = fusion.predict_at(min(t, lock["t_meas"] + args.coast_s))
+                if coasting:                 # no measurement for a while: hold, don't chase a stale velocity
+                    vel = [0.0, 0.0]
+                target = [est[i] + vel[i] * args.lead for i in (0, 1)]
+            elif V == 2 and z_meas is not None:
+                target = z_meas
+            if target is not None and not paused:
+                new = list(cmd)
+                for i in (0, 1):
+                    if i == 1 and args.no_tilt:
+                        continue
+                    e = target[i] - cmd[i]
+                    if abs(e) < args.deadband and abs(vel[i]) < 2.0:
+                        e_prev[i] = e
+                        continue
+                    integ[i] = clamp(integ[i] + e * dt, -args.i_max, args.i_max)
+                    step = args.kp * e + args.ki * integ[i] * dt + args.kd * (e - e_prev[i]) / max(dt, 1e-3)
+                    if V == 3:
+                        step += vel[i] * dt                     # feedforward: follow the estimated motion
+                    e_prev[i] = e
+                    new[i] = cmd[i] + clamp(step, -args.max_step, args.max_step)
+                if max(abs(new[0] - cmd[0]), abs(new[1] - cmd[1])) > 0.05:
+                    cmd = send(hdr, *new)
+                    sent = 1
+
+        loop_ms = (time.perf_counter() - t_loop) * 1000.0
+        u = v = None
+        if box_now is not None:
+            u, v = (box_now[0] + box_now[2]) / 2, (box_now[1] + box_now[3]) / 2
+        f = lambda x: "" if x is None else f"{x:.3f}"  # noqa: E731
+        log.writerow([hdr["frame_id"], f"{t:.6f}", args.variant, int(lock is not None), src, f(u), f(v),
+                      f(z_meas[0] if z_meas else None), f(z_meas[1] if z_meas else None),
+                      f(est[0] if est else None), f(est[1] if est else None), f(vel[0] if est else None),
+                      f(real[0]), f(real[1]), f(cmd[0]), f(cmd[1]), sent, det_frame if det_frame is not None else "",
+                      f(det_age), f(det_ms), f(trk_ms), f(trk_score), f(loop_ms), f(conf)])
+
+        # ---- display ----
+        if not args.headless or view_pub is not None:
+            if box_now is not None:
+                c = (0, 255, 0) if src == "det" else (255, 200, 0)
+                cv2.rectangle(frame, (int(box_now[0]), int(box_now[1])), (int(box_now[2]), int(box_now[3])), c, 2)
+            cv2.drawMarker(frame, (int(cam[2]), int(cam[3])), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
+            state = "PAUSED" if paused else ("LOCKED " + src if lock else "no target")
+            cv2.putText(frame, f"{args.variant} {state}  pan {cmd[0]:.1f} tilt {cmd[1]:.1f}  loop {loop_ms:.0f} ms",
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            keys = []
+            if view_pub is not None:
+                ok, enc = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                try:
+                    view_pub.send(enc.tobytes(), zmq.NOBLOCK)
+                except zmq.Again:
+                    pass
+                while True:
+                    try:
+                        keys.append(view_keys.recv(zmq.NOBLOCK).decode()[:1])
+                    except zmq.Again:
+                        break
+            if not args.headless:
+                cv2.imshow(f"track {args.variant}", frame)
+                keys.append(chr(cv2.waitKey(1) & 0xFF))
+            if any(k in ("q", "Q", "\x1b") for k in keys):
+                break
+            if any(k in ("c", "C") for k in keys):
+                paused, cmd = True, send(hdr, 0.0, 0.0)
+                print("re-centred, PAUSED (SPACE to resume)", flush=True)
+            if " " in keys:
+                paused = not paused
+                print("PAUSED" if paused else "RESUMED", flush=True)
+except KeyboardInterrupt:
+    pass
+log_f.close()
+print("log:", args.log, flush=True)

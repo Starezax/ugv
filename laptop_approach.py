@@ -143,6 +143,11 @@ ap.add_argument("--settle-dps", type=float, default=200.0,
                 help="assumed gimbal speed at --gimbal-spd, deg/s (adds |move|/this); lower if it still overshoots")
 ap.add_argument("--settle-timeout", type=float, default=1.5, help="s; give up waiting for the move to show up")
 ap.add_argument("--no-settle", action="store_true", help="old behaviour: correct on every detection")
+ap.add_argument("--steady-px", type=float, default=2.0,
+                help="while searching, a frame counts as settled only if the whole image moved less than this many "
+                     "pixels since the next frame (checked by phase correlation after the time-based settle wait)")
+ap.add_argument("--steady-timeout", type=float, default=1.0,
+                help="s; accept frames anyway if the image is still not steady this long after the settle wait")
 # chassis
 ap.add_argument("--drive-sign", type=float, default=1.0)
 ap.add_argument("--turn-sign", type=float, default=1.0)
@@ -183,6 +188,10 @@ ap.add_argument("--no-drive", action="store_true")
 ap.add_argument("--log", default="approach_log.csv")
 ap.add_argument("--headless", action="store_true", help="no video window (SSH / tests); stop with Ctrl+C")
 ap.add_argument("--duration", type=float, default=0.0, help="s; quit after this long (0 = run until stopped)")
+ap.add_argument("--view-port", type=int, default=0,
+                help="publish the annotated video on this port and take keys from view.py on port+1 "
+                     "(running on the Jetson: watch and control from the laptop with view.py); 0 = off")
+ap.add_argument("--view-quality", type=int, default=70, help="JPEG quality of the --view-port stream")
 args = ap.parse_args()
 
 GLOBAL_SWEEP = [float(a) for a in args.sweep.split(",")]
@@ -213,6 +222,15 @@ sub.setsockopt(zmq.SUBSCRIBE, b"")
 sub.connect(f"tcp://{args.robot}:5555")
 push = ctx.socket(zmq.PUSH)
 push.connect(f"tcp://{args.robot}:5556")
+view_pub = view_keys = None
+if args.view_port:
+    # annotated frames for view.py; SNDHWM 2 + NOBLOCK: a slow or absent viewer never stalls the control loop
+    view_pub = ctx.socket(zmq.PUB)
+    view_pub.setsockopt(zmq.SNDHWM, 2)
+    view_pub.bind(f"tcp://*:{args.view_port}")
+    view_keys = ctx.socket(zmq.PULL)
+    view_keys.bind(f"tcp://*:{args.view_port + 1}")
+    print(f"viewer stream on tcp://*:{args.view_port}, keys on tcp://*:{args.view_port + 1}", flush=True)
 
 print("[1/3] loading model...", flush=True)
 detector = TextDetector(args.prompt, model=args.model, noun=args.noun, attr_check=args.attr_check,
@@ -237,11 +255,13 @@ turn_now = 0.0                        # last turn command sent, "toward positive
 cmd_idx = 0                           # index of the last gimbal command sent
 sent_hist = deque(maxlen=100)         # (idx, pan, tilt) of recent gimbal commands
 pending = None                        # move we wait for before trusting detections (None = settled)
+t_last_move = 0.0                     # monotonic time of the last gimbal correction / search move
+unsteady_since = None                 # when the steady check first failed after the time-based settle
 
 
 def send_gimbal(hdr, pan, tilt, limit_step=True, correction=True):
     """correction=False: feed-forward only, never starts a new settle wait."""
-    global gimbal_pan, gimbal_tilt, cmd_idx, pending
+    global gimbal_pan, gimbal_tilt, cmd_idx, pending, t_last_move
     if limit_step:
         pan = gimbal_pan + clamp(pan - gimbal_pan, -args.max_step, args.max_step)
         tilt = gimbal_tilt + clamp(tilt - gimbal_tilt, -args.max_step, args.max_step)
@@ -253,6 +273,8 @@ def send_gimbal(hdr, pan, tilt, limit_step=True, correction=True):
                     "spd": args.gimbal_spd, "acc": args.gimbal_acc})
     cmd_idx += 1
     sent_hist.append((cmd_idx, gimbal_pan, gimbal_tilt))
+    if correction and changed:
+        t_last_move = time.monotonic()
     if correction and changed and not args.no_settle:
         move = max(abs(gimbal_pan - hdr["pan_cmd"]), abs(gimbal_tilt - hdr["tilt_cmd"]))
         pending = {"idx": cmd_idx, "settle": args.settle + move / args.settle_dps,
@@ -313,7 +335,7 @@ with open(os.path.splitext(args.log)[0] + "_args.json", "w") as f:
     json.dump(dict(vars(args), started=time.strftime("%Y-%m-%d %H:%M:%S")), f, indent=1)
 log = csv.writer(log_f)
 log.writerow(["frame_id", "t_capture", "state", "det_ms", "found", "box_ratio", "dist_m",
-              "pan_cmd", "tilt_cmd", "yaw_ff_deg", "L", "R", "moving", "det_mode", "n_dets", "src", "conf", "colour_p"])
+              "pan_cmd", "tilt_cmd", "yaw_ff_deg", "L", "R", "moving", "det_mode", "n_dets", "src", "conf", "colour_p", "steady_px"])
 
 state = "SEARCH"
 last_seen = 0.0
@@ -351,6 +373,27 @@ def on_sigint(*_):
     print("Ctrl+C -> stopping tracks and quitting", flush=True)
 
 
+def handle_key(k, hdr):
+    """One key from the local window or from view.py. Returns True for quit."""
+    global hold, paused
+    if k == " ":
+        if hold:
+            hold = paused = False         # leave HOLD: resume tracking and driving
+        else:
+            paused = not paused
+        send_drive(0.0, 0.0)
+        print("PAUSED" if paused else "RESUMED", flush=True)
+    elif k in ("c", "C"):
+        # hold, otherwise the next detection / search step immediately moves the gimbal away again
+        hold = paused = True
+        send_drive(0.0, 0.0)
+        send_gimbal(hdr, 0.0, 0.0, limit_step=False)
+        print("re-centered, HOLD (SPACE to resume)", flush=True)
+    elif k in ("q", "Q", "\x1b"):     # \x1b = ESC
+        return True
+    return False
+
+
 signal.signal(signal.SIGINT, on_sigint)
 
 t_start = time.time()
@@ -361,6 +404,35 @@ while not stop_requested:
     hdr_bytes, jpg = msg.split(b"\n", 1)
     hdr = json.loads(hdr_bytes)
     moving = update_settle(hdr)
+    steady_px = None
+    if (not moving and not args.no_settle and state in ("SEARCH", "CONFIRM", "LOST")
+            and time.monotonic() - t_last_move < 3.0 and time.time() >= spin_until):
+        # The time-based settle wait is only an estimate of when the servo stops (assumed speed, plus wobble at the
+        # end of a fast move). Check the image itself: compare this frame with the next one; if the whole picture
+        # still shifts, the camera is moving -> treat the frame as in-flight. Phase correlation measures the global
+        # shift, so a person walking through the view does not block it. Continue with the newer frame either way.
+        if sub.poll(300):
+            msg2 = sub.recv()
+            h2, jpg2 = msg2.split(b"\n", 1)
+            g1 = cv2.resize(cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE), (160, 120))
+            g2 = cv2.resize(cv2.imdecode(np.frombuffer(jpg2, np.uint8), cv2.IMREAD_GRAYSCALE), (160, 120))
+            if min(g1.std(), g2.std()) > 4.0:
+                (dx, dy), _ = cv2.phaseCorrelate(np.float32(g1), np.float32(g2))
+                steady_px = 4.0 * math.hypot(dx, dy)             # in 640x480 pixels
+            else:
+                steady_px = 0.0       # no texture (blank wall, simulator's grey): motion can't be measured
+            hdr, jpg = json.loads(h2), jpg2
+            moving = update_settle(hdr)
+            if not moving and steady_px > args.steady_px:
+                if unsteady_since is None:
+                    unsteady_since = time.monotonic()
+                if time.monotonic() - unsteady_since < args.steady_timeout:
+                    moving = True                                  # still shaking: not a usable frame yet
+                else:
+                    print(f"image not steady ({steady_px:.1f} px) {args.steady_timeout} s after the move, using it",
+                          flush=True)
+            if not moving:
+                unsteady_since = None
     frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
     h, w_img = frame.shape[:2]
     if first_frame:
@@ -619,7 +691,8 @@ while not stop_requested:
 
     log.writerow([hdr["frame_id"], f"{hdr['t_capture']:.6f}", state, f"{det_ms:.1f}", int(found),
                   box_ratio, None if target_dist is None else f"{target_dist:.2f}", f"{gimbal_pan:.2f}", f"{gimbal_tilt:.2f}", f"{yaw_ff:.2f}", f"{L:.3f}", f"{R:.3f}", int(moving), mode, len(dets), src,
-                  f"{dets[0][5]:.2f}" if dets else None, None if colour_p is None else f"{colour_p:.2f}"])
+                  f"{dets[0][5]:.2f}" if dets else None, None if colour_p is None else f"{colour_p:.2f}",
+                  None if steady_px is None else f"{steady_px:.1f}"])
 
     cv2.drawMarker(frame, (int(cx), int(cy)), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
     color = {"SEARCH": (0, 200, 255), "TRACK": (0, 255, 0), "LOST": (0, 0, 255), "ARRIVED": (255, 0, 255),
@@ -631,25 +704,27 @@ while not stop_requested:
     if target_dist is not None:
         txt += f"  dist {target_dist:.2f}/{args.arrive_dist:.2f} m"
     cv2.putText(frame, txt, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
-    if args.headless:
-        continue
-    cv2.imshow("search and approach", frame)
 
-    k = cv2.waitKey(1) & 0xFF
-    if k == ord(" "):
-        if hold:
-            hold = paused = False         # leave HOLD: resume tracking and driving
-        else:
-            paused = not paused
-        send_drive(0.0, 0.0)
-        print("PAUSED" if paused else "RESUMED", flush=True)
-    if k in (ord("c"), ord("C")):
-        # hold, otherwise the next detection / search step immediately moves the gimbal away again
-        hold = paused = True
-        send_drive(0.0, 0.0)
-        send_gimbal(hdr, 0.0, 0.0, limit_step=False)
-        print("re-centered, HOLD (SPACE to resume)", flush=True)
-    if k in (ord("q"), ord("Q"), 27):     # 27 = ESC
+    keys = []
+    if view_pub is not None:
+        ok, enc = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, args.view_quality])
+        if ok:
+            try:
+                view_pub.send(enc.tobytes(), zmq.NOBLOCK)
+            except zmq.Again:
+                pass
+        while True:                       # keys pressed in view.py since the last frame
+            try:
+                keys.append(view_keys.recv(zmq.NOBLOCK).decode()[:1])
+            except zmq.Again:
+                break
+    if not args.headless:
+        cv2.imshow("search and approach", frame)
+        keys.append(chr(cv2.waitKey(1) & 0xFF))
+    quit_requested = False
+    for key in keys:
+        quit_requested |= handle_key(key, hdr)
+    if quit_requested:
         break
 
 for _ in range(5):

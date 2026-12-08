@@ -72,16 +72,19 @@ class TextDetector:
         if self.attr_check or self.colour:
             import clip
             path = clip_weights if os.path.exists(clip_weights) else "ViT-B/32"
+            # loaded on the CPU (fp32, same numbers as the laptop), then moved to the GPU if there is one: on the
+            # Jetson a 4-box colour check takes ~460 ms on the CPU vs ~57 ms on the GPU
             self.clip, self.pre = clip.load(path, device="cpu")
-            self.clip.eval()
+            self.clip_device = "cuda" if torch.cuda.is_available() else "cpu"
+            self.clip = self.clip.to(self.clip_device).eval()
             with torch.no_grad():
                 if self.attr_check:
-                    t = self.clip.encode_text(clip.tokenize([prompt, f"a {self.noun}"]))
+                    t = self.clip.encode_text(clip.tokenize([prompt, f"a {self.noun}"]).to(self.clip_device))
                     self.text_feat = t / t.norm(dim=-1, keepdim=True)
                 if self.colour:
                     # the prompt with its colour swapped for every hue: "a blue chair", "a red chair", ...
                     variants = [re.sub(rf"\b{self.colour}\b", c, prompt, flags=re.I) for c in COLOUR_SET]
-                    t = self.clip.encode_text(clip.tokenize(variants))
+                    t = self.clip.encode_text(clip.tokenize(variants).to(self.clip_device))
                     self.colour_feat = t / t.norm(dim=-1, keepdim=True)
                     self.colour_idx = COLOUR_SET.index(self.colour)
 
@@ -119,7 +122,7 @@ class TextDetector:
             crop = frame[int(max(0, y1 - py)):int(min(h, y2 + py)), int(max(0, x1 - px)):int(min(w, x2 + px))]
             ims.append(self.pre(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))))
         with torch.no_grad():
-            f = self.clip.encode_image(torch.stack(ims))
+            f = self.clip.encode_image(torch.stack(ims).to(self.clip_device))
         return f / f.norm(dim=-1, keepdim=True)
 
     def colour_prob(self, frame, boxes):
@@ -141,7 +144,7 @@ class TextDetector:
             crop = frame[int(max(0, y1 - py)):int(min(h, y2 + py)), int(max(0, x1 - px)):int(min(w, x2 + px))]
             ims.append(self.pre(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))))
         with torch.no_grad():
-            f = self.clip.encode_image(torch.stack(ims))
+            f = self.clip.encode_image(torch.stack(ims).to(self.clip_device))
         s = 100.0 * (f / f.norm(dim=-1, keepdim=True)) @ self.text_feat.T
         return (s[:, 0] - s[:, 1]).tolist()
 

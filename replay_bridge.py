@@ -32,6 +32,13 @@ ap.add_argument("--still", type=int, default=0, help="--sim: index of the frame 
 ap.add_argument("--world-pan", type=float, default=50.0)
 ap.add_argument("--servo-dps", type=float, default=150.0)
 ap.add_argument("--hide", default=None, help="--sim: A:B seconds without the target")
+ap.add_argument("--motion", default=None,
+                help="--sim: moving target, sine:AMP:PERIOD (deg, s) or step:AMP:PERIOD (jumps between +-AMP)")
+ap.add_argument("--servo-delay", type=float, default=0.0, help="--sim: s before the servo reacts to a command")
+ap.add_argument("--target-u", type=float, default=None,
+                help="--sim: x pixel of the target in the world frame; logs its true angle from the image centre")
+ap.add_argument("--gt-log", default=None, help="--sim: per-frame ground truth csv")
+ap.add_argument("--duration", type=float, default=0.0, help="--sim: stop after this long, s")
 args = ap.parse_args()
 
 frames = sorted(glob.glob(os.path.join(args.seq, "frames", "*.jpg")))
@@ -64,16 +71,40 @@ if args.sim:
     px_per_deg = 273.0 * np.pi / 180.0          # fx of our camera, pinhole near the centre
     hide = [float(x) for x in args.hide.split(":")] if args.hide else None
     pan_real, t_prev, t0, frame_id = 0.0, time.monotonic(), time.monotonic(), 0
-    print(f"sim: world at {args.world_pan} deg, servo {args.servo_dps} deg/s")
+    motion = args.motion.split(":") if args.motion else None
+    cmd_hist = []                                   # (t, pan_cmd) to apply the servo delay
+    gt = None
+    if args.gt_log:
+        import csv
+        gt_f = open(args.gt_log, "w", newline="")
+        gt = csv.writer(gt_f)
+        gt.writerow(["frame_id", "t_capture", "world_pan", "pan_real", "pan_cmd", "err_deg", "visible"])
+    print(f"sim: world at {args.world_pan} deg, servo {args.servo_dps} deg/s, delay {args.servo_delay} s, "
+          f"motion {args.motion}")
     while True:
         t = time.monotonic()
+        if args.duration and t - t0 > args.duration:
+            break
+        world_pan = args.world_pan
+        if motion:
+            amp, period = float(motion[1]), float(motion[2])
+            ph = (t - t0) / period
+            world_pan += amp * (np.sin(2 * np.pi * ph) if motion[0] == "sine" else (1 if int(ph) % 2 else -1))
+        cmd_hist.append((t, state["pan_cmd"]))
+        target_cmd = cmd_hist[0][1]
+        while len(cmd_hist) > 1 and cmd_hist[1][0] <= t - args.servo_delay:
+            cmd_hist.pop(0)
+            target_cmd = cmd_hist[0][1]
+        if cmd_hist[0][0] <= t - args.servo_delay:
+            target_cmd = cmd_hist[0][1]
         step = args.servo_dps * (t - t_prev)
-        pan_real += max(-step, min(step, state["pan_cmd"] - pan_real))
+        pan_real += max(-step, min(step, target_cmd - pan_real))
         t_prev = t
         view = np.full_like(world, 128)
-        shift = int(round((pan_real - args.world_pan) * px_per_deg))   # camera turns right -> scene moves left
+        shift = int(round((pan_real - world_pan) * px_per_deg))   # camera turns right -> scene moves left
         w = world.shape[1]
-        if not (hide and hide[0] <= t - t0 < hide[1]) and abs(shift) < w:
+        hidden = bool(hide and hide[0] <= t - t0 < hide[1])
+        if not hidden and abs(shift) < w:
             if shift >= 0:
                 view[:, :w - shift] = world[:, shift:]
             else:
@@ -82,10 +113,19 @@ if args.sim:
         hdr = {"frame_id": frame_id, "t_capture": t, "pan_cmd": state["pan_cmd"], "tilt_cmd": state["tilt_cmd"],
                "pan_fb": None, "tilt_fb": None}
         pub.send(json.dumps(hdr).encode() + b"\n" + jpg.tobytes())
+        if gt is not None and args.target_u is not None:
+            # true direction of the target minus where the camera points (pinhole, like the shift above)
+            err = world_pan + (args.target_u - w / 2) / px_per_deg - pan_real
+            gt.writerow([frame_id, f"{t:.6f}", f"{world_pan:.3f}", f"{pan_real:.3f}", f"{state['pan_cmd']:.3f}",
+                         f"{err:.3f}", int(not hidden and abs(err * px_per_deg) < w / 2)])
         frame_id += 1
         if frame_id % 30 == 0:
-            print(f"t {t - t0:5.1f}  cmd {state['pan_cmd']:7.1f}  real {pan_real:7.1f}", flush=True)
+            print(f"t {t - t0:5.1f}  world {world_pan:6.1f}  cmd {state['pan_cmd']:7.1f}  real {pan_real:7.1f}",
+                  flush=True)
         time.sleep(max(0.0, 1.0 / args.fps - (time.monotonic() - t)))
+    if gt is not None:
+        gt_f.close()
+    raise SystemExit(0)
 print(f"replaying {len(frames)} frames from {args.seq}")
 frame_id = 0
 while True:
