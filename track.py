@@ -1,5 +1,5 @@
 """
-track.py -- keeps the Pan-Tilt camera on a text-described object. One script, three variants (proposal V1-V3),
+track.py -- keeps the Pan-Tilt camera on a text-described object. One script, four variants (proposal V1-V4),
 same detector, threads and log format, so the comparison is fair:
 
   V1  gimbal driven directly by the latest detection, settle gating (the control law of laptop_v1.py).
@@ -8,6 +8,16 @@ same detector, threads and log format, so the comparison is fair:
   V3  + Kalman filter (constant velocity, per axis) on the target bearing, with delay compensation: a late
       detection is applied at its capture time and the tracker measurements after it are replayed up to now;
       the command leads the target by the control latency (velocity feedforward).
+  V4  + identity check (CLIP): the detector thread also embeds each detection crop (CLIP ViT-B/32 image features).
+      After the first lock the template (anchor embedding, never replaced) is taken once the target is near the image
+      centre (--id-anchor-deg; at the edge the 100 deg lens distorts it: a backpack 35 deg off-centre matched its
+      centred self at only 0.76-0.84), or the most centred one after --id-anchor-s. Later confident matches go into a
+      small gallery (pose / light changes). While locked, a detection inside the association gate is used only if it looks
+      like the template (--id-track-thr), so a look-alike walking through the gate does not steal the lock. After
+      LOST the template is kept: re-acquisition takes only candidates with template similarity >= --id-thr (then
+      ranked by template + --id-text-w x text similarity), and because identity is checked it may accept weaker
+      detections (--id-reacq-conf). Key f (window / view.py) forgets the template (wrong first lock).
+      det_ms includes the CLIP time; id_ms logs it separately.
 
 Angles: everything is in gimbal-command degrees (pan right +, tilt up +). The bridge echoes the COMMANDED angle in
 every frame header, but the servo needs ~0.3-0.5 s to get there (and the ESP32 feedback is unusable, HANDOVER 9),
@@ -41,7 +51,7 @@ import zmq
 ap = argparse.ArgumentParser()
 ap.add_argument("--robot", required=True)
 ap.add_argument("--prompt", required=True)
-ap.add_argument("--variant", choices=["v1", "v2", "v3"], default="v3")
+ap.add_argument("--variant", choices=["v1", "v2", "v3", "v4"], default="v3")
 ap.add_argument("--model", default="yolov8s-worldv2.pt")
 ap.add_argument("--conf", type=float, default=0.10, help="detector threshold")
 ap.add_argument("--acquire-conf", type=float, default=0.15, help="score needed for a first lock")
@@ -69,17 +79,22 @@ ap.add_argument("--gain", type=float, default=0.8, help="V1: fraction of the err
 ap.add_argument("--settle", type=float, default=0.15, help="V1: s to wait after a move")
 ap.add_argument("--settle-dps", type=float, default=200.0, help="V1: + |move| / this")
 ap.add_argument("--settle-timeout", type=float, default=1.5)
-# servo model (V2/V3)
-ap.add_argument("--servo-dps", type=float, default=200.0, help="assumed gimbal speed, deg/s")
-ap.add_argument("--servo-delay", type=float, default=0.05, help="s from the header echo to the servo starting")
+# servo model (V2/V3). Measured on the robot 2026-12-09 with gimbal_probe.py (40 deg steps): the image starts moving
+# 0.20-0.25 s after the header echo, mean speed 71-92 deg/s, peak 117-135. The old guesses (200 deg/s, 0.05 s) made the
+# model run ahead of the real camera -> target bearing pushed along the move -> gimbal ran away to +-180 (HANDOVER 26.3).
+ap.add_argument("--servo-dps", type=float, default=90.0, help="gimbal speed, deg/s (measured)")
+ap.add_argument("--servo-delay", type=float, default=0.22, help="s from the header echo to the image moving (measured)")
 # V2/V3 tracker + PID
 ap.add_argument("--trk-score", type=float, default=0.6)
 ap.add_argument("--trk-max-s", type=float, default=3.0, help="trust the tracker alone at most this long after a detection")
-ap.add_argument("--kp", type=float, default=0.5, help="per frame, fraction of the error")
+ap.add_argument("--kp", type=float, default=0.2,
+                help="per frame, fraction of the error (0.5 oscillated +-20 deg on the robot with the 0.22 s servo delay)")
 ap.add_argument("--ki", type=float, default=0.5, help="1/s")
 ap.add_argument("--kd", type=float, default=0.0, help="s")
 ap.add_argument("--i-max", type=float, default=10.0, help="deg*s, integral clamp")
-ap.add_argument("--max-step", type=float, default=15.0, help="max command change per frame, deg")
+ap.add_argument("--max-step", type=float, default=4.0,
+                help="max command change per frame, deg; 4 x 20 fps = 80 deg/s, below the servo speed, so the command "
+                     "never runs far ahead of the real gimbal (15 = 300 deg/s did)")
 # V3 Kalman
 ap.add_argument("--kf-q", type=float, default=20000.0, help="process noise: target angular acceleration, (deg/s^2)^2")
 ap.add_argument("--kf-r-trk", type=float, default=1.0, help="tracker measurement noise, deg^2")
@@ -87,6 +102,27 @@ ap.add_argument("--kf-r-det", type=float, default=0.5, help="detector measuremen
 ap.add_argument("--kf-gate", type=float, default=16.0, help="reject measurements with Mahalanobis^2 above this")
 ap.add_argument("--lead", type=float, default=0.15, help="V3: command leads the target by this much, s")
 ap.add_argument("--max-vel", type=float, default=120.0, help="V3: cap on the estimated target speed, deg/s")
+# V4 identity, CLIP image cosine to the template. bus.jpg test: same person under box jitter 0.87-0.99, other
+# people 0.54-0.83 -- TUNE on the recorded sequences
+ap.add_argument("--id-thr", type=float, default=0.85,
+                help="V4: re-acquisition after LOST needs at least this similarity to the template")
+ap.add_argument("--id-track-thr", type=float, default=0.75,
+                help="V4: while locked, a detection in the gate must be at least this similar to the template")
+ap.add_argument("--id-update-thr", type=float, default=0.90,
+                help="V4: detections at least this similar to the ANCHOR (first-lock embedding) are added to the "
+                     "gallery, at most every 0.5 s -- against the anchor, so the gallery cannot drift step by step")
+ap.add_argument("--id-gallery", type=int, default=8, help="V4: anchor + this many - 1 recent embeddings")
+ap.add_argument("--id-anchor-deg", type=float, default=10.0,
+                help="V4: take the template from the first detection at most this far from the image centre")
+ap.add_argument("--id-anchor-s", type=float, default=3.0,
+                help="V4: if the target is not centred this long after the first lock, use the most centred one")
+ap.add_argument("--id-text-w", type=float, default=0.5,
+                help="V4: weight of the CLIP text similarity when ranking re-acquisition candidates")
+ap.add_argument("--id-reacq-conf", type=float, default=0.10,
+                help="V4: detector score enough for re-acquisition when the template matches")
+ap.add_argument("--id-max-cands", type=int, default=6,
+                help="V4: CLIP-embed at most this many detections per frame (the most confident; the rest are "
+                     "unverified and not used once a template exists)")
 # output
 ap.add_argument("--log", default="track_log.csv")
 ap.add_argument("--headless", action="store_true")
@@ -278,6 +314,48 @@ class Fusion:
         return [k.x[0] + k.x[1] * (t - self.t) for k in self.f], [k.x[1] for k in self.f]
 
 
+# ---------------- V4 identity ----------------
+class Identity:
+    """V4: appearance memory of the locked object, CLIP image embeddings (unit vectors) of its detections. The first
+    one (anchor) is never replaced and new entries must match it (--id-update-thr), so the gallery cannot drift onto
+    a look-alike; the recent ones follow pose and light changes. Similarity = best cosine over the gallery."""
+
+    def __init__(self, size):
+        self.anchor, self.recent, self.t_add = None, deque(maxlen=max(1, size - 1)), -1e9
+        self.cand, self.t_lock = None, None      # before the anchor: (off-centre deg, embedding), first lock time
+
+    def ready(self):
+        return self.anchor is not None
+
+    def reset(self):
+        self.__init__(self.recent.maxlen + 1)
+
+    def drop_pending(self):
+        """LOST before the template was taken: the next lock starts over."""
+        if self.anchor is None:
+            self.cand = self.t_lock = None
+
+    def sim(self, f):
+        return max(float(g @ f) for g in [self.anchor, *self.recent])
+
+    def add(self, f, t, off):
+        """embedding of a used detection, `off` deg from the image centre. Before the anchor: keep the most centred
+        one and make it the anchor once it is centred enough (or after --id-anchor-s); returns True then. After:
+        join the gallery if it matches the anchor (rate-limited)."""
+        if self.anchor is None:
+            if self.t_lock is None:
+                self.t_lock = t
+            if self.cand is None or off < self.cand[0]:
+                self.cand = (off, f)
+            if off <= args.id_anchor_deg or t - self.t_lock >= args.id_anchor_s:
+                self.anchor, self.t_add = self.cand[1], t
+                return True
+        elif t - self.t_add >= 0.5 and float(self.anchor @ f) >= args.id_update_thr:
+            self.recent.append(f)
+            self.t_add = t
+        return False
+
+
 # ---------------- detector thread ----------------
 class DetectorThread(threading.Thread):
     """Runs the detector on the newest submitted frame; results come back with the frame's capture info."""
@@ -304,9 +382,15 @@ class DetectorThread(threading.Thread):
             t_last = time.monotonic()
             t0 = time.perf_counter()
             dets = self.det(frame, mode="full")
+            ids, id_ms = None, None
+            if V == 4:                    # (embedding, text similarity) per detection, None = not embedded
+                t1 = time.perf_counter()
+                k = min(len(dets), args.id_max_cands)
+                ids = self.det.embed(frame, dets[:k]) + [None] * (len(dets) - k)
+                id_ms = (time.perf_counter() - t1) * 1000.0
             if args.det_extra_ms > 0:
                 time.sleep(args.det_extra_ms / 1000.0)
-            self.out.put((frame, info, dets, (time.perf_counter() - t0) * 1000.0))
+            self.out.put((frame, info, dets, ids, (time.perf_counter() - t0) * 1000.0, id_ms))
 
 
 # ---------------- setup ----------------
@@ -329,8 +413,10 @@ if args.view_port:
 print("[1/3] loading model...", flush=True)
 from detector import TextDetector  # noqa: E402  (after the prints: importing torch takes a while)
 
-detector = TextDetector(args.prompt, model=args.model, conf=args.conf)
+detector = TextDetector(args.prompt, model=args.model, conf=args.conf, identity=V == 4)
 detector(np.zeros((480, 640, 3), np.uint8))          # warm-up (CUDA context, kernels)
+if V == 4:
+    detector.embed(np.zeros((480, 640, 3), np.uint8), [[0, 0, 64, 64, 1.0]])
 dthread = DetectorThread(detector)
 dthread.start()
 tracker = None
@@ -338,7 +424,8 @@ if V >= 2:
     from tracker import TemplateTracker
     tracker = TemplateTracker(min_score=args.trk_score)
     print("tracker backend:", tracker.backend, flush=True)
-fusion = Fusion() if V == 3 else None
+fusion = Fusion() if V >= 3 else None
+identity = Identity(args.id_gallery) if V == 4 else None
 gimbal = GimbalModel(args.servo_dps, args.servo_delay)
 print(f"[2/3] {args.variant} ready, waiting for frames from {args.robot}", flush=True)
 
@@ -346,7 +433,8 @@ log_f = open(args.log, "w", newline="")
 log = csv.writer(log_f)
 log.writerow(["frame_id", "t_capture", "variant", "locked", "src", "u", "v", "meas_pan", "meas_tilt",
               "est_pan", "est_tilt", "est_vpan", "real_pan", "real_tilt", "cmd_pan", "cmd_tilt", "sent",
-              "det_frame", "det_age_ms", "det_ms", "trk_ms", "trk_score", "loop_ms", "conf"])
+              "det_frame", "det_age_ms", "det_ms", "trk_ms", "trk_score", "loop_ms", "conf",
+              "id_sim", "id_txt", "id_rej", "id_ms"])
 
 cmd = None                 # last command we sent (pan, tilt)
 lock = None                # dict(box, box_real, t_det, t_meas) while locked
@@ -371,19 +459,38 @@ def gate_deg(age_s):
     return args.assoc_deg + args.max_target_dps * abs(age_s)
 
 
-def pick(dets, frame_real, cam, expect, gate=None):
-    """detection to use: nearest to the expected direction when locked, else the best one above acquire-conf."""
-    best, best_d = None, None
-    for dd in dets:
+def pick(dets, frame_real, cam, expect, gate=None, ids=None):
+    """detection to use -> ((det, bearing, index) or None, number of candidates rejected by the identity check).
+    Locked: nearest to the expected direction inside the gate. Not locked: the most confident one above
+    acquire-conf. V4 with a template (ids given): candidates must also look like the locked object; when not locked
+    (re-acquisition) the best template + text match wins."""
+    check = ids is not None and identity.ready()
+    best, best_key, rejected = None, None, 0
+    for i, dd in enumerate(dets):
         b = box_bearing(dd, frame_real, cam)
         if expect is None:
-            if dd[4] >= args.acquire_conf and (best is None or dd[4] > best[0][4]):
-                best = (dd, b)
+            if not check:
+                if dd[4] < args.acquire_conf:
+                    continue
+                key = dd[4]
+            else:
+                if dd[4] < args.id_reacq_conf:
+                    continue
+                if ids[i] is None or identity.sim(ids[i][0]) < args.id_thr:
+                    rejected += 1
+                    continue
+                key = identity.sim(ids[i][0]) + args.id_text_w * ids[i][1]
         else:
             d_ang = math.hypot(b[0] - expect[0], 0 if args.no_tilt else b[1] - expect[1])
-            if d_ang < (gate or args.assoc_deg) and (best_d is None or d_ang < best_d):
-                best, best_d = (dd, b), d_ang
-    return best
+            if d_ang >= (gate or args.assoc_deg):
+                continue
+            if check and (ids[i] is None or identity.sim(ids[i][0]) < args.id_track_thr):
+                rejected += 1
+                continue
+            key = -d_ang
+        if best is None or key > best_key:
+            best, best_key = (dd, b, i), key
+    return best, rejected
 
 
 try:
@@ -422,11 +529,13 @@ try:
 
         src, z_meas, z_det_now, box_now = "", None, None, None
         det_frame = det_age = det_ms = trk_ms = trk_score = conf = None
+        id_sim = id_txt = id_ms = None
+        id_rej = 0
         sent = 0
 
         # ---- detections that finished since the last frame ----
         while not dthread.out.empty():
-            dframe, info, dets, det_ms = dthread.out.get()
+            dframe, info, dets, ids, det_ms, id_ms = dthread.out.get()
             det_frame, det_age = info["frame_id"], (t - info["t"]) * 1000.0
             gate = None
             if lock is None:
@@ -436,16 +545,27 @@ try:
             else:
                 expect = box_bearing(lock["box"], lock["box_real"], cam)
                 gate = gate_deg(lock.get("box_t", info["t"]) - info["t"])
-            p = pick(dets, info["real"] if V >= 2 else (info["hdr"]["pan_cmd"], info["hdr"]["tilt_cmd"]),
-                     cam, expect, gate)
+            p, n_rej = pick(dets, info["real"] if V >= 2 else (info["hdr"]["pan_cmd"], info["hdr"]["tilt_cmd"]),
+                            cam, expect, gate, ids)
+            id_rej += n_rej
             if p is None:
                 continue
-            dd, zb = p
+            dd, zb, i_det = p
             conf = dd[4]
+            reacq = identity is not None and identity.ready()
+            if identity is not None and ids[i_det] is not None:
+                feat, id_txt = ids[i_det]
+                id_sim = identity.sim(feat) if identity.ready() else None
+                ex, ey = pixel_to_angles((dd[0] + dd[2]) / 2, (dd[1] + dd[3]) / 2, *cam)
+                off = abs(ex) if args.no_tilt else math.hypot(ex, ey)
+                if identity.add(feat, info["t"], off):
+                    print(f"template taken {identity.cand[0]:.1f} deg off-centre, "
+                          f"{info['t'] - identity.t_lock:.1f} s after the lock", flush=True)
             if lock is None:
                 lock = {"t_det": info["t"], "t_meas": info["t"], "trk_hist": deque(maxlen=60)}
                 integ = [0.0, 0.0]
-                print(f"LOCK conf {conf:.2f} at pan {zb[0]:.1f} tilt {zb[1]:.1f}", flush=True)
+                what = f"RE-ACQUIRED (template sim {id_sim:.2f})" if reacq else "LOCK"
+                print(f"{what} conf {conf:.2f} at pan {zb[0]:.1f} tilt {zb[1]:.1f}", flush=True)
             lock["t_det"] = info["t"]
             lock["t_meas"] = max(lock["t_meas"], info["t"])
             if V == 1:
@@ -509,12 +629,14 @@ try:
                 tracker.reset()
             if fusion is not None:
                 fusion.reset()
+            if identity is not None:
+                identity.drop_pending()
 
         # ---- V2/V3 control: PID on (target direction - command), every frame ----
         est, vel = None, [0.0, 0.0]
         if V >= 2 and lock is not None:
             target = None
-            if V == 3 and fusion.ready():
+            if V >= 3 and fusion.ready():
                 coasting = t - lock["t_meas"] > args.coast_s
                 est, vel = fusion.predict_at(min(t, lock["t_meas"] + args.coast_s))
                 if coasting:                 # no measurement for a while: hold, don't chase a stale velocity
@@ -533,7 +655,7 @@ try:
                         continue
                     integ[i] = clamp(integ[i] + e * dt, -args.i_max, args.i_max)
                     step = args.kp * e + args.ki * integ[i] * dt + args.kd * (e - e_prev[i]) / max(dt, 1e-3)
-                    if V == 3:
+                    if V >= 3:
                         step += vel[i] * dt                     # feedforward: follow the estimated motion
                     e_prev[i] = e
                     new[i] = cmd[i] + clamp(step, -args.max_step, args.max_step)
@@ -550,7 +672,8 @@ try:
                       f(z_meas[0] if z_meas else None), f(z_meas[1] if z_meas else None),
                       f(est[0] if est else None), f(est[1] if est else None), f(vel[0] if est else None),
                       f(real[0]), f(real[1]), f(cmd[0]), f(cmd[1]), sent, det_frame if det_frame is not None else "",
-                      f(det_age), f(det_ms), f(trk_ms), f(trk_score), f(loop_ms), f(conf)])
+                      f(det_age), f(det_ms), f(trk_ms), f(trk_score), f(loop_ms), f(conf),
+                      f(id_sim), f(id_txt), id_rej, f(id_ms)])
 
         # ---- display ----
         if not args.headless or view_pub is not None:
@@ -559,6 +682,9 @@ try:
                 cv2.rectangle(frame, (int(box_now[0]), int(box_now[1])), (int(box_now[2]), int(box_now[3])), c, 2)
             cv2.drawMarker(frame, (int(cam[2]), int(cam[3])), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
             state = "PAUSED" if paused else ("LOCKED " + src if lock else "no target")
+            if identity is not None:
+                state += " id " + (f"{id_sim:.2f}" if id_sim is not None else
+                                   ("set" if identity.ready() else "none"))
             cv2.putText(frame, f"{args.variant} {state}  pan {cmd[0]:.1f} tilt {cmd[1]:.1f}  loop {loop_ms:.0f} ms",
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
             keys = []
@@ -581,6 +707,13 @@ try:
             if any(k in ("c", "C") for k in keys):
                 paused, cmd = True, send(hdr, 0.0, 0.0)
                 print("re-centred, PAUSED (SPACE to resume)", flush=True)
+            if identity is not None and any(k in ("f", "F") for k in keys):
+                identity.reset()
+                lock = None
+                integ = [0.0, 0.0]
+                tracker.reset()
+                fusion.reset()
+                print("template forgotten, lock dropped (next lock = new target)", flush=True)
             if " " in keys:
                 paused = not paused
                 print("PAUSED" if paused else "RESUMED", flush=True)
