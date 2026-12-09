@@ -988,6 +988,48 @@ off-centre 1.0 s after the lock; similarity of the backpack to its template **0.
 0.76-0.84, median 0.81), 0 detections of it rejected (before: 9); tracking unchanged (pan sd 1.5 deg, locked 100%).
 The simulator look-alike test still passes (template at 8.7 deg off-centre, 142 look-alikes rejected, re-acquired).
 
+### 26.4 Recorded robot tests: `run_test.sh` + `eval/score_track.py`
+
+One command per test, on the Jetson (`cd ~/ugv`, Pi bridge running; gimbal only):
+```
+./run_test.sh <name> --prompt "a person" [--variant v4] [--duration 30] [--offset 35] [--scenario walk_sideways] \
+              [--scene lab1] [--notes "..."] [-- extra track.py args]
+venv/bin/python eval/score_track.py rec/<name> [rec/<other> ...]      # one row per run, markdown table
+```
+It runs `track.py` and `record.py` on the same stream; `rec/<name>/` gets every camera frame (replayable offline with
+`replay_bridge.py --seq rec/<name>`), `track.csv`, `track_stdout.txt` (LOCK / LOST / RE-ACQUIRED) and `test.json`
+(prompt, variant, scenario, args, code version: git commit, or file hashes on the Jetson, whose `~/ugv` is not a git
+checkout). `--offset DEG` turns the gimbal first, so a static target starts off-centre (settle test, needs nobody).
+Copy a test to the laptop: `scp -r jetson:ugv/rec/<name> rec/`.
+
+`score_track.py` without labels: time to first lock, locked / tracked share, settle time (within 5 deg for 1 s), pointing
+error of the tracked box after settling (mean, p90), command std (wobble), losses + recovery time, RUNAWAY flag,
+V4 rejections / template similarity, latencies. With labels (`rec/<name>/gt.json` or `eval/gt.json`, keys
+`<name>/<frame:06d>.jpg`, format of `eval/make_gt.py`): correct / wrong / missed share -- needed for wrong-lock tests.
+
+Test set to record (S = scenario name for `--scenario`):
+
+| S | Setup | People | Measures |
+|---|---|---|---|
+| `static_offset` | still object, `--offset 35` | none | settle, wobble |
+| `walk_sideways` | person walks slowly sideways 2-3 m away, back and forth | 1 | following error, tracked share |
+| `leave_return` | target walks out of view and back, a similar-looking person stays | 2 | wrong locks, re-acquisition (labels) |
+| `crossing` | look-alike walks between camera and target | 2 | V4 keeps the lock (labels) |
+| `low_light` | `walk_sideways` with the lights dimmed | 1 | robustness |
+
+Scores of today's logs (`eval/score_track.py` on the 26.3 runs + `rec/bp_static_01`):
+
+| run | locked | settle s | err mean | err p90 | sd pan | sd tilt | lost |
+|---|---|---|---|---|---|---|---|
+| first V4 run, old defaults | 0.66 | - | 29.6 | 46.5 | 83.2 | 37.1 | 16 (RUNAWAY) |
+| servo 90 / 0.22 | 0.31 | - | 28.6 | 44.4 | 53.4 | 14.6 | 1 |
+| + max-step 4 | 0.88 | - | 15.0 | 28.9 | 12.5 | 16.1 | 1 |
+| + kp 0.2 | 1.00 | 2.5 | 1.3 | 1.9 | 1.65 | 0.86 | 0 |
+| + centred template | 1.00 | 5.05 | 1.3 | 2.4 | 1.54 | 0.66 | 0 |
+| `rec/bp_static_01` (run_test.sh) | 1.00 | 4.05 | 1.16 | 2.09 | 1.38 | 0.34 | 0 |
+
+Settle time varies between runs (2.5-5 s; the start bearing differed by ~12 deg): repeat each test 3x before comparing.
+
 ### 26.2 Next steps for V4
 
 1. Tune `--id-thr` / `--id-track-thr` / `--id-update-thr` on the recordings with look-alikes (S-scenarios with

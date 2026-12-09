@@ -721,3 +721,6 @@ except KeyboardInterrupt:
     pass
 log_f.close()
 print("log:", args.log, flush=True)
+# exit at once: a normal interpreter shutdown with the detector thread still holding CUDA aborts with
+# "terminate called without an active exception" (harmless, but it looks like a crash and exits non-zero)
+os._exit(0)
