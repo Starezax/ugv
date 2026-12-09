@@ -1,6 +1,6 @@
 # Handover: UGV text-guided tracking (AI course project)
 
-Last updated: 2026-12-08 -- **Jetson on the robot, V2/V3 (`track.py`), simulator results, first driving run: see
+Last updated: 2026-12-09 -- **V4 identity check written (`track.py --variant v4`), section 26.** 2026-12-08: **Jetson on the robot, V2/V3 (`track.py`), simulator results, first driving run: see
 section 25 first.** Before that: 2026-10-24 by Zakhar (29/30 sequences recorded, `record.py` + `run_seq.sh`); 2026-10-24 midterm fixes
 (camera-jump fix, zoom for far objects, quick GT + metrics in `eval/`)
 
@@ -13,7 +13,7 @@ how much each one helps:
 - V1: gimbal driven directly by the latest detection (baseline) -- DONE, works on the robot
 - V2: + fast tracker (CSRT) between detections + PID -- TODO
 - V3: + Kalman filter with delay compensation (late detections applied at capture time) -- TODO
-- V4: + CLIP identity check for re-acquisition (distractors of the same class) -- TODO (Ivan)
+- V4: + CLIP identity check for re-acquisition (distractors of the same class) -- written, see section 26 (Ivan)
 
 Extension (not part of the graded scope unless the mentor agrees): search for the object and drive to it
 (`laptop_approach.py`) -- first version works, see section 6.
@@ -33,7 +33,7 @@ Full plan, scenarios S1-S6 and metrics: see the proposal PDF.
 | Sequence recording (S1-S6) | 29/30 done 2026-10-18, only `S6_seq05` missing -- see section 6; quick GT on 308 frames in `eval/gt.json` |
 | Jetson availability | **done 2026-12-08**: Jetson Orin on the robot, cable to the Pi, Tailscale access (section 25.1) |
 | V2 / V3 | **written 2026-12-08** (`track.py`), compared in the closed-loop simulator (section 25.6); robot runs TODO |
-| V4 | not started |
+| V4 | **written 2026-12-09** (`track.py --variant v4`, CLIP template check), simulator-tested (section 26); thresholds to tune on recordings, robot runs TODO |
 
 ## 3. Hardware and how it is wired
 
@@ -895,3 +895,107 @@ work; avoid small dark objects (a mouse becomes "the black power adapter").
 4. Approach success rate at 2/4/6 m with the steady-frame search; then try `--max-speed 0.2`.
 5. Move the Jetson out of the camera's view.
 6. V4 (identity check) -- the adapter-vs-mouse lock shows why it is needed.
+
+## 26. V4 identity check (2026-12-09, Ivan)
+
+`track.py --variant v4` = V3 + a CLIP identity check. Branch `v4-identity`.
+
+How it works:
+- The detector thread also embeds each detection crop with CLIP ViT-B/32 (`TextDetector(identity=True).embed()`), at
+  most `--id-max-cands 6` per frame. Cost on the laptop CPU: ~50 ms per detection (`id_ms`), so `det_ms` roughly
+  doubles (56 -> 110 ms). Not measured on the Jetson yet (the colour check there was ~57 ms for 4 boxes on the GPU).
+- First lock: same rule as V3 (most confident detection >= `--acquire-conf`). The **anchor** embedding is taken once the
+  target is within `--id-anchor-deg 10` of the image centre (or the most centred one after `--id-anchor-s 3`); the
+  console prints `template taken X deg off-centre, Y s after the lock`. Until then there is no identity check; LOST
+  before that starts over. (At the edge of the 100 deg lens the crop is distorted, see 26.3.)
+  Later detections that match the anchor at >= `--id-update-thr 0.90` join a small gallery (every 0.5 s at most,
+  `--id-gallery 8`) to follow pose/light changes. New entries are compared with the anchor, not the gallery, so the
+  template cannot drift step by step onto a look-alike (that happened in a first test with a gallery-wide check).
+- While locked: a detection inside the association gate is used only if its similarity to the gallery is >=
+  `--id-track-thr 0.75`; otherwise it is counted in `id_rej` and ignored (the tracker keeps going).
+- After LOST the template is kept. Re-acquisition only takes candidates with similarity >= `--id-thr 0.85`, ranked by
+  similarity + `--id-text-w 0.5` x CLIP text similarity; detector score >= `--id-reacq-conf 0.10` is enough because
+  identity is checked. The console prints `RE-ACQUIRED (template sim ...)`.
+- Key `f` (window or `view.py`) forgets the template and drops the lock, for a wrong first lock.
+- New log columns: `id_sim` (similarity of the used detection), `id_txt` (its CLIP text similarity), `id_rej`
+  (candidates rejected by identity on this frame), `id_ms`.
+
+Simulator: `replay_bridge.py --swap A:B:IDX` shows frame IDX of the sequence as the world between A and B s
+(e.g. the scene with the target painted out, look-alikes still there).
+
+### 26.1 First numbers (laptop CPU, ultralytics `bus.jpg`, prompt "a person", 4 people)
+
+CLIP image similarity, same person under box jitter (+-5% shift, +-10% size): **0.87-0.99**. Different people:
+**0.54-0.83**. Text similarity is flat (0.21-0.23 for all four), as expected for a bare noun -- it only helps for
+prompts with attributes. The thresholds above come from this one image: **tune them on the recordings**
+(different views of the same object will score lower than box jitter).
+
+Look-alike test (`--swap 6:14:1`: 0-6 s full scene, 6-14 s target painted out, 14-24 s target back; servo model
+matched in sim and `track.py`, 150 deg/s):
+
+| Segment | V3 | V4 |
+|---|---|---|
+| 0-6 s, target visible | locks target, mean error 3.1 deg | locks target, 4.2 deg |
+| 6-14 s, target gone | **re-locks a look-alike** (person 2, ~20 deg away) | LOST, 120 look-alike candidates rejected, holds |
+| 14-24 s, target back | stays on the look-alike, **22.2 deg** | `RE-ACQUIRED (template sim 1.00)`, **0.5 deg** |
+
+Caveat: a still image, so the template match on return is trivially perfect (same pixels).
+
+Regression check, target moving (`eval/sim_track.py --variants v3,v4 --rates 0,2 --motion sine:20:6 --seq <bus
+scene> --target-u 117 --duration 20`, laptop CPU): CLIP makes detections ~50 ms older, the Kalman delay
+compensation absorbs it -- no loss in pointing accuracy:
+
+| Detector | V3 MAE / p90 (deg) | V4 MAE / p90 (deg) | det age V3 / V4 (ms) |
+|---|---|---|---|
+| full rate | 1.35 / 2.14 | 1.35 / 2.15 | 109 / 161 |
+| 2 Hz | 1.37 / 2.11 | 1.35 / 2.12 | 109 / 161 |
+
+### 26.3 First robot runs of track.py V2-V4: gimbal runaway, fixed (2026-12-09)
+
+`track.py` V2/V3/V4 had never run on the robot. First V4 run: the gimbal swung to +-180 deg pan / 90 deg tilt
+again and again (log `runs/track_log.csv` on the Jetson). Not the identity check -- the V2/V3 control loop.
+
+Cause: the servo model (`--servo-dps 200 --servo-delay 0.05`, guesses) ran far ahead of the real gimbal. The target
+bearing = model angle + angle in the image, so when the model is ahead, the target seems to move along with the
+gimbal -> the command chases it -> positive feedback.
+
+Measured with `gimbal_probe.py` (new; gimbal only, phase correlation of consecutive frames, 40 deg steps; log
+`runs/gimbal_probe_acc0.csv` on the Jetson): the image starts moving **0.20-0.25 s after the header echo**, mean
+speed **71-92 deg/s** (peak 117-135). Sending small steps every frame is barely slower than one big command.
+
+Robot runs, V4, prompt "a black backpack" (static, scores 0.31-0.44), gimbal started 35 deg off (`/tmp/run_offset.sh`
+on the Jetson), 20 s each, logs `runs/v4_bp_*.csv` on the Jetson:
+
+| Settings | cmd_pan sd after 5 s | cmd_tilt sd | locked |
+|---|---|---|---|
+| old defaults (first run) | runaway to +-180 | runaway | 0.65 |
+| servo 90 deg/s, 0.22 s | 13.9 (up to 145) | 7.0 | 0.10 |
+| + `--max-step 4` (80 deg/s, below the servo) | 12.1 | 16.6 | 0.84 |
+| + `--kp 0.2` | **1.6** | **0.8** | **1.00** |
+
+These are the new defaults in `track.py`. The simulator numbers in 25.6 used kp 0.5 / max-step 15 / servo 200: re-run
+the sweep with `eval/sim_track.py --servo-dps 90 --servo-delay 0.22` to match the robot. Not yet tested: moving
+target, V2/V3 on the robot with the new defaults.
+
+V4 finding: CLIP similarity of the same static backpack to its template was only **0.76-0.84**, because the anchor
+was taken at the first lock, when the backpack was 35 deg off-centre (edge of the 100 deg lens, distorted). Since new
+gallery entries must match the anchor at >= 0.90, the gallery never grew. One re-acquisition passed at 0.86, just
+over `--id-thr 0.85`. Fix to do: take the anchor once the target is near the image centre (or the best detection
+in the first ~2 s), and re-tune the thresholds on real data.
+
+**Fixed the same day** (`--id-anchor-deg 10`, `--id-anchor-s 3`): same robot scenario, the template was taken 3.7 deg
+off-centre 1.0 s after the lock; similarity of the backpack to its template **0.85-0.99, median 0.97** (before:
+0.76-0.84, median 0.81), 0 detections of it rejected (before: 9); tracking unchanged (pan sd 1.5 deg, locked 100%).
+The simulator look-alike test still passes (template at 8.7 deg off-centre, 142 look-alikes rejected, re-acquired).
+
+### 26.2 Next steps for V4
+
+1. Tune `--id-thr` / `--id-track-thr` / `--id-update-thr` on the recordings with look-alikes (S-scenarios with
+   distractors): per sequence, embed the GT box of the target and all other detections, plot same-object vs.
+   other-object similarity, pick thresholds (an `eval/` script).
+2. Robot run: two people with similar clothes, one is the target; target walks out of view and back in while the
+   other stays. Compare V3 vs V4 wrong-lock rate.
+3. Measure `id_ms` on the Jetson; if too slow, embed only candidates inside the gate when locked.
+4. The template tracker has no identity check: if it slides onto a look-alike, V4 only recovers after the detector
+   stops confirming it (`--trk-max-s`) and LOST. A faster fix: drop the tracker when `id_rej` stays > 0 while the
+   tracker is the only source.

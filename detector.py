@@ -13,6 +13,9 @@ Default = what V1 does: YOLO-World with the whole prompt as its one class, on th
     (sim(crop, "a yellow chair") > sim(crop, "a chair")). Works for chairs, but NOT in general: for "a dark box"
     the distractors (black devices) are dark too and the check removes the real box (eval/README.md). Hence off
     by default; telling one object from look-alikes is V4's job (visual template of the locked object).
+  - identity embeddings (opt-in, identity=True, used by track.py --variant v4): embed() returns the CLIP image
+    embedding of each box crop and its similarity to the prompt text; track.py compares them with the template of
+    the locked object.
 """
 import os
 
@@ -59,7 +62,8 @@ def iou(a, b):
 
 class TextDetector:
     def __init__(self, prompt, model="yolov8s-worldv2.pt", noun=None, conf=0.10, imgsz=640, attr_check=False,
-                 clip_weights="weights/clip/ViT-B-32.pt", attr_margin=0.0, max_cands=8, colour_check=False):
+                 clip_weights="weights/clip/ViT-B-32.pt", attr_margin=0.0, max_cands=8, colour_check=False,
+                 identity=False):
         self.prompt = prompt
         auto_noun, has_attr = split_prompt(prompt)
         self.noun = noun or auto_noun
@@ -69,7 +73,7 @@ class TextDetector:
         self.yolo.set_classes([self.noun if self.attr_check else prompt])
         words = re.findall(r"[a-z]+", prompt.lower())
         self.colour = next((w for w in words if w in CHROMATIC), None) if colour_check else None
-        if self.attr_check or self.colour:
+        if self.attr_check or self.colour or identity:
             import clip
             path = clip_weights if os.path.exists(clip_weights) else "ViT-B/32"
             # loaded on the CPU (fp32, same numbers as the laptop), then moved to the GPU if there is one: on the
@@ -87,6 +91,9 @@ class TextDetector:
                     t = self.clip.encode_text(clip.tokenize(variants).to(self.clip_device))
                     self.colour_feat = t / t.norm(dim=-1, keepdim=True)
                     self.colour_idx = COLOUR_SET.index(self.colour)
+                if identity:
+                    t = self.clip.encode_text(clip.tokenize([prompt]).to(self.clip_device))
+                    self.prompt_feat = (t / t.norm(dim=-1, keepdim=True))[0]
 
     def _yolo(self, crops):
         """crops: list of (image, x0, y0) -> boxes in full-frame coordinates [x1, y1, x2, y2, det_conf]."""
@@ -119,11 +126,21 @@ class TextDetector:
         ims = []
         for x1, y1, x2, y2, *_ in boxes:
             px, py = 0.1 * (x2 - x1), 0.1 * (y2 - y1)
-            crop = frame[int(max(0, y1 - py)):int(min(h, y2 + py)), int(max(0, x1 - px)):int(min(w, x2 + px))]
+            xa, xb = int(max(0, x1 - px)), int(min(w, x2 + px))
+            ya, yb = int(max(0, y1 - py)), int(min(h, y2 + py))
+            crop = frame[ya:max(yb, ya + 2), xa:max(xb, xa + 2)]      # at least 2x2 px (degenerate boxes)
             ims.append(self.pre(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))))
         with torch.no_grad():
             f = self.clip.encode_image(torch.stack(ims).to(self.clip_device))
         return f / f.norm(dim=-1, keepdim=True)
+
+    def embed(self, frame, boxes):
+        """identity=True: per box (CLIP image embedding as a unit numpy vector, cosine similarity to the prompt)."""
+        if not boxes:
+            return []
+        f = self._crop_feats(frame, boxes).float()
+        txt = (f @ self.prompt_feat.float()).tolist()
+        return list(zip(f.cpu().numpy(), txt))
 
     def colour_prob(self, frame, boxes):
         """Per box: CLIP probability that it has the prompt's colour, among the same prompt in other hues.

@@ -8,6 +8,8 @@ The image does NOT react to the commands, so this tests that the laptop scripts 
 at --world-pan deg; the camera view is that frame shifted by (pan - world_pan) * fx (grey outside it). The servo
 turns toward the command at --servo-dps; the header echoes the command at once, like the real bridge.
 --hide A:B blanks the world between A and B s (target gone) to test re-search.
+--swap A:B:IDX shows frame IDX of the sequence as the world between A and B s (e.g. the scene with the target
+removed and look-alikes still there: tests wrong re-locks, track.py --variant v4).
 
   python replay_bridge.py --seq rec/S1_seq04 --sim --world-pan 50 --hide 15:25
 
@@ -32,6 +34,7 @@ ap.add_argument("--still", type=int, default=0, help="--sim: index of the frame 
 ap.add_argument("--world-pan", type=float, default=50.0)
 ap.add_argument("--servo-dps", type=float, default=150.0)
 ap.add_argument("--hide", default=None, help="--sim: A:B seconds without the target")
+ap.add_argument("--swap", default=None, help="--sim: A:B:IDX -- between A and B s the world is frame IDX")
 ap.add_argument("--motion", default=None,
                 help="--sim: moving target, sine:AMP:PERIOD (deg, s) or step:AMP:PERIOD (jumps between +-AMP)")
 ap.add_argument("--servo-delay", type=float, default=0.0, help="--sim: s before the servo reacts to a command")
@@ -70,6 +73,10 @@ if args.sim:
     world = cv2.imread(frames[args.still])
     px_per_deg = 273.0 * np.pi / 180.0          # fx of our camera, pinhole near the centre
     hide = [float(x) for x in args.hide.split(":")] if args.hide else None
+    swap = None
+    if args.swap:
+        a, b, idx = args.swap.split(":")
+        swap = (float(a), float(b), cv2.imread(frames[int(idx)]))
     pan_real, t_prev, t0, frame_id = 0.0, time.monotonic(), time.monotonic(), 0
     motion = args.motion.split(":") if args.motion else None
     cmd_hist = []                                   # (t, pan_cmd) to apply the servo delay
@@ -100,15 +107,17 @@ if args.sim:
         step = args.servo_dps * (t - t_prev)
         pan_real += max(-step, min(step, target_cmd - pan_real))
         t_prev = t
+        scene = swap[2] if swap and swap[0] <= t - t0 < swap[1] else world
         view = np.full_like(world, 128)
         shift = int(round((pan_real - world_pan) * px_per_deg))   # camera turns right -> scene moves left
         w = world.shape[1]
         hidden = bool(hide and hide[0] <= t - t0 < hide[1])
+        hidden_gt = hidden or bool(swap and swap[0] <= t - t0 < swap[1])    # assumes IDX has no target
         if not hidden and abs(shift) < w:
             if shift >= 0:
-                view[:, :w - shift] = world[:, shift:]
+                view[:, :w - shift] = scene[:, shift:]
             else:
-                view[:, -shift:] = world[:, :w + shift]
+                view[:, -shift:] = scene[:, :w + shift]
         ok, jpg = cv2.imencode(".jpg", view)
         hdr = {"frame_id": frame_id, "t_capture": t, "pan_cmd": state["pan_cmd"], "tilt_cmd": state["tilt_cmd"],
                "pan_fb": None, "tilt_fb": None}
@@ -117,7 +126,7 @@ if args.sim:
             # true direction of the target minus where the camera points (pinhole, like the shift above)
             err = world_pan + (args.target_u - w / 2) / px_per_deg - pan_real
             gt.writerow([frame_id, f"{t:.6f}", f"{world_pan:.3f}", f"{pan_real:.3f}", f"{state['pan_cmd']:.3f}",
-                         f"{err:.3f}", int(not hidden and abs(err * px_per_deg) < w / 2)])
+                         f"{err:.3f}", int(not hidden_gt and abs(err * px_per_deg) < w / 2)])
         frame_id += 1
         if frame_id % 30 == 0:
             print(f"t {t - t0:5.1f}  world {world_pan:6.1f}  cmd {state['pan_cmd']:7.1f}  real {pan_real:7.1f}",
