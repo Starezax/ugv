@@ -1030,6 +1030,42 @@ Scores of today's logs (`eval/score_track.py` on the 26.3 runs + `rec/bp_static_
 
 Settle time varies between runs (2.5-5 s; the start bearing differed by ~12 deg): repeat each test 3x before comparing.
 
+### 26.5 Walk tests and the V4 identity fix (2026-12-10)
+
+Recorded with `run_test.sh` (prompt "a person"): `walk_01` one person walks ~175 deg around the robot; `walk_02` two
+people, one leaves and comes back; `walk_03` a second person crosses in front of the target. `c` was pressed in
+walk_01 (21 s) and walk_03 (start) -- `c` = re-centre AND pause; use SPACE / q during tests.
+
+Live (gimbal active): walk_01 pan error mean 2.8 / p90 5.8 deg at up to 35 deg/s; walk_02 2.0 / 3.9 deg.
+walk_03 showed the V4 weakness: in the crossing the tracker and the detections slid onto the man in front, who
+scored 0.80-0.98 against the target's template (target 0.84-0.99) -- one CLIP similarity does not tell two people in
+the same room apart, and the same person turning / coming close drops as much (0.93 -> 0.86) as a swap (0.96 -> 0.88).
+
+Fix (`track.py`, V4): among detections in the gate the best template match wins; a running CLIP similarity (EMA) is
+compared with the target's own typical level (`--id-margin 0.07`), and a drop counts as "ID LOST" only if the torso
+colour (HSV histogram, `torso_hist`) also stops matching the target's recent colour (`--id-colour-thr 0.35`;
+same person vs 0.5 s earlier median 0.72-0.98, other people 0.01-0.24). Re-acquisition needs CLIP >= typical -
+margin, a matching torso colour when visible, and `--id-confirm 2` detections in a row.
+
+Offline evaluation: `eval/replay_eval.sh` replays recordings through `track.py` on the Jetson (GPU timing like the
+robot; `replay_bridge.py --orig` sends the recorded frame ids + gimbal angles, so labels match and the gimbal model
+sees what the robot did), then scores with `eval/gt_walks.json` (target box every 10th frame, checked by eye,
+138 frames). Logs on the Jetson: `runs/replay/<tag>/`.
+
+| Version (replays, 2-3 repeats each) | walk_03 correct / wrong | walk_01 correct / wrong | walk_01 false ID LOST per run |
+|---|---|---|---|
+| before (commit 0392aaa + logging fix) | 55% / **35%** | 72% / 1% | 0 |
+| CLIP running similarity only, margin 0.05 / 0.07 / 0.09 | 74 / 5, 73 / 8, 74 / 14% | 61 / 0, 69 / 0, 69 / 4% | 4, 6-7, 2 |
+| **+ torso colour (final)** | **99% / 0%** | 70% / 1% | 0.7 |
+
+walk_02: with "a person" the replay's first lock is sometimes the other man, so it is scored as "stays on the person it
+locked first": final version 3/3 runs, the target re-acquired when he came back. (The CLIP-only version re-acquired the
+look-alike in 2/3 runs -- hence the colour check on re-acquisition.)
+
+Still open: after the target walks out of the image, the template tracker clings to the background at the edge for
+up to `--trk-max-s 3` s before LOST (walk_02, also V2/V3). Prompts with two people: describe the target ("a person in a
+black t-shirt"), otherwise the first lock is whoever the detector likes best.
+
 ### 26.2 Next steps for V4
 
 1. Tune `--id-thr` / `--id-track-thr` / `--id-update-thr` on the recordings with look-alikes (S-scenarios with

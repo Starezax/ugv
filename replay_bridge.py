@@ -14,6 +14,8 @@ removed and look-alikes still there: tests wrong re-locks, track.py --variant v4
   python replay_bridge.py --seq rec/S1_seq04 --sim --world-pan 50 --hide 15:25
 
   python replay_bridge.py --seq rec/S1_seq04 --loop
+  python replay_bridge.py --seq rec/walk_03 --orig --fps 20   (recorded frame ids + gimbal angles in the headers;
+                                                               pair with track.py --start-paused, see eval/replay_eval.sh)
   python laptop_approach.py --robot 127.0.0.1 --prompt "a yellow chair" --no-drive --headless --duration 20
 """
 import argparse
@@ -42,6 +44,9 @@ ap.add_argument("--target-u", type=float, default=None,
                 help="--sim: x pixel of the target in the world frame; logs its true angle from the image centre")
 ap.add_argument("--gt-log", default=None, help="--sim: per-frame ground truth csv")
 ap.add_argument("--duration", type=float, default=0.0, help="--sim: stop after this long, s")
+ap.add_argument("--orig", action="store_true",
+                help="replay: send the recorded frame_id and pan/tilt_cmd (frames.csv) instead of a counter and the "
+                     "commands received, so labels match and track.py's gimbal model sees what the robot did")
 args = ap.parse_args()
 
 frames = sorted(glob.glob(os.path.join(args.seq, "frames", "*.jpg")))
@@ -136,12 +141,21 @@ if args.sim:
         gt_f.close()
     raise SystemExit(0)
 print(f"replaying {len(frames)} frames from {args.seq}")
+orig = {}
+if args.orig:
+    import csv
+    orig = {int(r["frame_id"]): (float(r["pan_cmd"]), float(r["tilt_cmd"]))
+            for r in csv.DictReader(open(os.path.join(args.seq, "frames.csv")))}
 frame_id = 0
 while True:
     for f in frames:
         t = time.monotonic()
         hdr = {"frame_id": frame_id, "t_capture": t, "pan_cmd": state["pan_cmd"], "tilt_cmd": state["tilt_cmd"],
                "pan_fb": None, "tilt_fb": None}
+        if args.orig:
+            fid = int(os.path.splitext(os.path.basename(f))[0])
+            hdr["frame_id"] = fid
+            hdr["pan_cmd"], hdr["tilt_cmd"] = orig.get(fid, (state["pan_cmd"], state["tilt_cmd"]))
         pub.send(json.dumps(hdr).encode() + b"\n" + open(f, "rb").read())
         frame_id += 1
         if frame_id % 100 == 0:
