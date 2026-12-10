@@ -1,6 +1,7 @@
 # Handover: UGV text-guided tracking (AI course project)
 
-Last updated: 2026-12-09 -- **V4 identity check written (`track.py --variant v4`), section 26.** 2026-12-08: **Jetson on the robot, V2/V3 (`track.py`), simulator results, first driving run: see
+Last updated: 2026-12-10 -- **V1-V4 comparison (robot static test + simulator with the real servo), section 26.6;
+V4 identity fix with torso colour, 26.5.** 2026-12-09: **V4 identity check written (`track.py --variant v4`), section 26.** 2026-12-08: **Jetson on the robot, V2/V3 (`track.py`), simulator results, first driving run: see
 section 25 first.** Before that: 2026-10-24 by Zakhar (29/30 sequences recorded, `record.py` + `run_seq.sh`); 2026-10-24 midterm fixes
 (camera-jump fix, zoom for far objects, quick GT + metrics in `eval/`)
 
@@ -1065,6 +1066,48 @@ look-alike in 2/3 runs -- hence the colour check on re-acquisition.)
 Still open: after the target walks out of the image, the template tracker clings to the background at the edge for
 up to `--trk-max-s 3` s before LOST (walk_02, also V2/V3). Prompts with two people: describe the target ("a person in a
 black t-shirt"), otherwise the first lock is whoever the detector likes best.
+
+### 26.6 V1-V4 comparison: robot static test + simulator with the real servo (2026-12-10)
+
+Run unattended on the Jetson (`runs/agenda_1210.sh`, log `runs/agenda_1210.log`). Pi had rebooted: bridge restarted and
+clock set by hand (25.2).
+
+**Robot, static target** (metal bottle ~2 m across the table, prompt "a vacuum flask" -- the only wording that found it;
+`--imgsz 1280` because at 640 the tape roll in front scored 0.38 vs the bottle 0.12; start 35 deg off, alternating
++-35, variants interleaved per repeat, 5 repeats, 20 s each; `rec/bottle_v*_r*`, `runs/bottle_1210_score.md`):
+
+| Variant | settled | settle s median (range) | err mean / p90 deg | cmd sd pan / tilt deg | failed |
+|---|---|---|---|---|---|
+| V1 | 5/5 | 2.0 (1.2-5.2) | 1.31 / 2.94 | 1.01 / 1.40 | 0 |
+| V2 | 5/5 | **1.0 (0.9-1.1)** | **0.83 / 1.47** | **0.58 / 0.13** | 0 |
+| V3 | 5/5 | 2.9 (1.1-4.8) | 0.87 / 1.65 | 1.45 / 0.78 | 0 |
+| V4 | 4/5 | 1.9 (1.6-10.7) | 0.94 / 1.73 | 0.98 / 0.75 | 1 |
+
+Static target: V2 best; the V3/V4 velocity lead adds some wobble on a target that does not move.
+V4 failure (`bottle_v4_r4`): the template tracker found no texture on the ~20 px bottle, so control ran on 5 Hz
+detections 200 ms old and overshot (-35 -> +17 -> -29 deg); after LOST the bottle sat 27 deg off-centre and scored below
+the re-acquisition bar against the centred template (wide-lens distortion, see 26.3) -> held still for 17 s.
+
+**Simulator** (`eval/sim_track.py --variants v1,v2,v3,v4 --servo-dps 90 --servo-delay 0.22`, new defaults kp 0.2,
+max-step 4; `runs/sim/*_servo90_1210/`), mean absolute pointing error, deg:
+
+| Motion | Detector | V1 | V2 | V3 | V4 |
+|---|---|---|---|---|---|
+| sine 20 deg / 6 s (<= 21 deg/s) | 1 / 2 / 5 / full Hz | 13.1 / 9.7 / 7.1 / 3.9 | 6.4 / 6.4 / 6.4 / 6.4 | 2.2 / 2.3 / 2.2 / 2.2 | 2.2 / 2.3 / 2.2 / 2.2 |
+| sine 30 deg / 3 s (<= 63 deg/s) | 1 / 2 / 5 / full Hz | 28.8 / 44.0 / 42.1 / 38.2 | 18.1 / 18.3 / 18.2 / 18.0 | 11.5 / 11.6 / 11.2 / 10.8 | 11.4 / 11.3 / 11.1 / 10.9 |
+| same, detector +300 ms | 2 / full Hz | 36.3 / 36.3 | 18.2 / 18.3 | 11.7 / 11.9 | 11.5 / 11.7 |
+
+Moving target: V3/V4 ~3x better than V2 and 2-20x better than V1, insensitive to detector rate and +300 ms latency;
+V4 = V3 (identity check costs ~50 ms detection age, no accuracy). These replace 25.6 (that simulated a 200 deg/s servo
+with kp 0.5 / max-step 15). The new gentle gains cost V2 on moving targets (6.4 vs 2.1 deg) -- V3/V4 compensate with
+the velocity feedforward. The fast sine is beyond the hardware (servo ~90 deg/s, command cap 80 deg/s).
+
+`eval/score_track.py` fix: frames without a box are neutral in the settle window (V1 logs a box only on detection frames,
+its settle time was never found before).
+
+Open: (1) V4 re-acquisition at the image edge -- e.g. after LOST turn toward the best candidate and check identity once
+it is centred; (2) V3/V4 overshoot when the tracker cannot follow a small object (detections only); (3) V2 gain for
+moving targets.
 
 ### 26.2 Next steps for V4
 

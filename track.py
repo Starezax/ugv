@@ -65,6 +65,8 @@ ap.add_argument("--prompt", required=True)
 ap.add_argument("--variant", choices=["v1", "v2", "v3", "v4"], default="v3")
 ap.add_argument("--model", default="yolov8s-worldv2.pt")
 ap.add_argument("--conf", type=float, default=0.10, help="detector threshold")
+ap.add_argument("--imgsz", type=int, default=640,
+                help="detector input size; 1280 = frame upscaled 2x for small / far objects (~3x slower)")
 ap.add_argument("--acquire-conf", type=float, default=0.15, help="score needed for a first lock")
 ap.add_argument("--assoc-deg", type=float, default=12.0,
                 help="once locked, a detection must be within this angle of the expected target direction")
@@ -488,7 +490,7 @@ if args.view_port:
 print("[1/3] loading model...", flush=True)
 from detector import TextDetector  # noqa: E402  (after the prints: importing torch takes a while)
 
-detector = TextDetector(args.prompt, model=args.model, conf=args.conf, identity=V == 4)
+detector = TextDetector(args.prompt, model=args.model, conf=args.conf, imgsz=args.imgsz, identity=V == 4)
 detector(np.zeros((480, 640, 3), np.uint8))          # warm-up (CUDA context, kernels)
 if V == 4:
     detector.embed(np.zeros((480, 640, 3), np.uint8), [[0, 0, 64, 64, 1.0]])

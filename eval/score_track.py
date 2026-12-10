@@ -98,16 +98,17 @@ def score(path):
     res["locked_frac"] = round(sum(r["locked"] == "1" for r in after) / len(after), 3) if after else 0.0
     res["tracked_frac"] = round(sum(r["off"] is not None for r in after) / len(after), 3) if after else 0.0
 
-    # settle: first time the target stays within settle-deg for settle-hold s (a frame without a box breaks it)
+    # settle: first time the target stays within settle-deg for settle-hold s. Frames without a box are neutral (V1
+    # logs a box only on detection frames); a box outside settle-deg, or a lost lock, restarts the window.
     settle_i, start = None, None
     for i, r in enumerate(after):
-        if r["off"] is not None and r["off"] <= args.settle_deg:
+        if r["locked"] != "1" or (r["off"] is not None and r["off"] > args.settle_deg):
+            start = None
+        elif r["off"] is not None:
             start = i if start is None else start
             if r["t"] - after[start]["t"] >= args.settle_hold:
                 settle_i = start
                 break
-        else:
-            start = None
     res["settle_s"] = round(after[settle_i]["t"] - after[0]["t"], 2) if settle_i is not None else None
     steady = after[settle_i:] if settle_i is not None else after
     offs = sorted(r["off"] for r in steady if r["off"] is not None)
