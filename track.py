@@ -9,7 +9,10 @@ same detector, threads and log format, so the comparison is fair:
       detection is applied at its capture time and the tracker measurements after it are replayed up to now;
       the command leads the target by the control latency (velocity feedforward).
   V4  + identity check (CLIP): the detector thread also embeds each detection crop (CLIP ViT-B/32 image features).
-      After the first lock the template (anchor embedding, never replaced) is taken once the target is near the image
+      After the first lock the template (anchor embedding, never replaced) is taken from a sharp, confident view --
+      the whole image moved < --id-sharp-px since the previous frame (phase correlation, measured, not the servo model:
+      the real gimbal trails the model by ~0.22 s) and detector score >= --acquire-conf (bottle_v4_r4, 2026-12-10: a motion-blurred
+      0.14 detection became the template, later sharp views scored below the bar) -- once the target is near the image
       centre (--id-anchor-deg; at the edge the 100 deg lens distorts it: a backpack 35 deg off-centre matched its
       centred self at only 0.76-0.84), or the most centred one after --id-anchor-s. Later confident matches go into a
       small gallery (pose / light changes). One detection does not tell two people in the same room apart (walk_03,
@@ -26,6 +29,11 @@ same detector, threads and log format, so the comparison is fair:
         similarity >= max(--id-thr, typical level - --id-margin) and, when the torso is visible, a matching colour,
         confirmed in --id-confirm detections in a row; it may
         accept weaker detector scores (--id-reacq-conf) because identity is checked.
+      - look closer (opt-in, --id-look-thr 0.75; not yet tested live): at the image edge the 100 deg lens distorts the crop, so the target can score below the bar
+        against its centred template (bottle 27 deg off-centre, 2026-12-10: held still 17 s). Not locked and no
+        candidate passes, but one is close (>= --id-look-thr) and > --id-look-deg off-centre: turn to it without
+        locking, check it once centred with the normal rules; if it fails, turn back and ignore that direction for
+        --id-look-cooldown s.
       Key f (window / view.py) forgets the template (wrong first lock).
       det_ms includes the CLIP time; id_ms logs it separately.
 
@@ -139,6 +147,16 @@ ap.add_argument("--id-colour-thr", type=float, default=0.35,
 ap.add_argument("--id-ref-n", type=int, default=60, help="V4: typical level = median of this many recent similarities")
 ap.add_argument("--id-confirm", type=int, default=2,
                 help="V4: re-acquisition needs the same candidate to match in this many detections in a row")
+ap.add_argument("--id-sharp-px", type=float, default=3.0,
+                help="V4: the template is taken only from frames whose whole image moved less than this since the "
+                     "previous frame, px (fast swings blur the crop; slow following is fine)")
+ap.add_argument("--id-look-thr", type=float, default=1.0,
+                help="V4 look closer (opt-in, e.g. 0.75): off-centre candidates at least this similar get centred and "
+                     "re-checked; 1 = off. Not yet tested live; in replays it also turned to look-alike people")
+ap.add_argument("--id-look-deg", type=float, default=10.0, help="V4 look closer: only candidates this far off-centre")
+ap.add_argument("--id-look-s", type=float, default=1.5, help="V4 look closer: s to confirm after the gimbal settled")
+ap.add_argument("--id-look-cooldown", type=float, default=8.0,
+                help="V4 look closer: after a failed look, ignore that direction this long, s")
 ap.add_argument("--id-text-w", type=float, default=0.5,
                 help="V4: weight of the CLIP text similarity when ranking re-acquisition candidates")
 ap.add_argument("--id-reacq-conf", type=float, default=0.10,
@@ -401,13 +419,16 @@ class Identity:
             self.levels.append(s)
         return False
 
-    def add(self, f, t, off):
-        """embedding of a used detection, `off` deg from the image centre. Before the anchor: keep the most centred
-        one and make it the anchor once it is centred enough (or after --id-anchor-s); returns True then. After:
-        join the gallery if it matches the anchor (rate-limited)."""
+    def add(self, f, t, off, sharp=True):
+        """embedding of a used detection, `off` deg from the image centre, `sharp` = image steady and a confident
+        detection (only matters for the anchor; gallery entries must match the anchor anyway). Before the anchor: keep
+        the most centred sharp one and make it the anchor once it is centred enough
+        (or after --id-anchor-s); returns True then. After: join the gallery if it matches the anchor (rate-limited)."""
         if self.anchor is None:
             if self.t_lock is None:
                 self.t_lock = t
+            if not sharp:
+                return False
             if self.cand is None or off < self.cand[0]:
                 self.cand = (off, f)
             if off <= args.id_anchor_deg or t - self.t_lock >= args.id_anchor_s:
@@ -519,6 +540,10 @@ pending = None             # V1 settle gating
 integ, e_prev = [0.0, 0.0], [0.0, 0.0]
 t_prev_frame = None
 paused = args.start_paused
+look = None                # V4 look closer: dict(bearing, hold, t_ready, t_end) while centring a candidate
+look_block = []            # (pan, tilt, t_expiry) directions a failed look ruled out
+prev_small = None          # V4: previous frame, 160x120 grey, for the image-shift (blur) check
+hann = cv2.createHanningWindow((160, 120), cv2.CV_32F)
 t_start = time.monotonic()
 first = True
 
@@ -537,13 +562,14 @@ def gate_deg(age_s):
 
 
 def pick(dets, frame_real, cam, expect, gate=None, ids=None, dframe=None):
-    """detection to use -> ((det, bearing, index) or None, number of candidates rejected by the identity check).
+    """detection to use -> ((det, bearing, index) or None, number of candidates rejected by the identity check,
+    near miss for V4 look-closer: (bearing, sim, off-centre deg) or None).
     Locked: nearest to the expected direction inside the gate. Not locked: the most confident one above
     acquire-conf. V4 with a template (ids given): candidates must also look like the locked object; locked, the best
     template match inside the gate wins (look-alikes next to the target); not locked (re-acquisition) the best
     template + text match above Identity.thr_reacq()."""
     check = ids is not None and identity.ready()
-    best, best_key, rejected = None, None, 0
+    best, best_key, rejected, near = None, None, 0, None
     for i, dd in enumerate(dets):
         b = box_bearing(dd, frame_real, cam)
         s = identity.sim(ids[i][0]) if check and ids[i] is not None else None
@@ -557,6 +583,11 @@ def pick(dets, frame_real, cam, expect, gate=None, ids=None, dframe=None):
                     continue
                 if s is None or s < identity.thr_reacq():
                     rejected += 1
+                    off = math.hypot(b[0] - frame_real[0], 0 if args.no_tilt else b[1] - frame_real[1])
+                    if s is not None and s >= args.id_look_thr and off > args.id_look_deg \
+                            and not any(math.hypot(b[0] - q[0], b[1] - q[1]) < 8.0 for q in look_block) \
+                            and (near is None or s > near[1]):
+                        near = (b, s, off)
                     continue
                 # torso colour must match the target's last known colour when both are visible (walk_02: the target
                 # walked out, a look-alike with another shirt stayed and scored 0.92 on CLIP)
@@ -578,7 +609,7 @@ def pick(dets, frame_real, cam, expect, gate=None, ids=None, dframe=None):
                 key = -d_ang
         if best is None or key > best_key:
             best, best_key = (dd, b, i), key
-    return best, rejected
+    return best, rejected, near
 
 
 try:
@@ -613,7 +644,14 @@ try:
             elif time.monotonic() - pending["t_sent"] > args.settle_timeout:
                 pending = None
 
-        dthread.submit(frame, {"frame_id": hdr["frame_id"], "t": t, "hdr": hdr, "real": real})
+        shift_px = None
+        if identity is not None:                 # V4: how much the whole image moved since the previous frame
+            small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 120)).astype(np.float32)
+            if prev_small is not None:
+                (sdx, sdy), _ = cv2.phaseCorrelate(prev_small, small, hann)
+                shift_px = 4.0 * math.hypot(sdx, sdy)         # in 640x480 pixels
+            prev_small = small
+        dthread.submit(frame, {"frame_id": hdr["frame_id"], "t": t, "hdr": hdr, "real": real, "shift_px": shift_px})
 
         src, z_meas, z_det_now, box_now, det_box = "", None, None, None, None
         det_frame = det_age = det_ms = trk_ms = trk_score = conf = None
@@ -625,6 +663,8 @@ try:
         while not dthread.out.empty():
             dframe, info, dets, ids, det_ms, id_ms = dthread.out.get()
             det_frame, det_age = info["frame_id"], (t - info["t"]) * 1000.0
+            if look is not None and info["t"] < look["t_ready"]:
+                continue                                 # taken while the gimbal was turning to the candidate
             gate = None
             if lock is None:
                 expect = None
@@ -633,10 +673,20 @@ try:
             else:
                 expect = box_bearing(lock["box"], lock["box_real"], cam)
                 gate = gate_deg(lock.get("box_t", info["t"]) - info["t"])
-            p, n_rej = pick(dets, info["real"] if V >= 2 else (info["hdr"]["pan_cmd"], info["hdr"]["tilt_cmd"]),
-                            cam, expect, gate, ids, dframe)
+            p, n_rej, near = pick(dets, info["real"] if V >= 2 else (info["hdr"]["pan_cmd"], info["hdr"]["tilt_cmd"]),
+                                  cam, expect, gate, ids, dframe)
             id_rej += n_rej
             if p is None:
+                if near is not None and lock is None and look is None and not paused:
+                    bn, sn, offn = near
+                    hold = list(cmd)
+                    cmd = send(hdr, bn[0], bn[1])
+                    sent = 1
+                    move = max(abs(cmd[0] - hold[0]), abs(cmd[1] - hold[1]))
+                    t_ready = t + args.servo_delay + move / args.servo_dps + 0.3
+                    look = {"bearing": bn, "hold": hold, "t_ready": t_ready, "t_end": t_ready + args.id_look_s}
+                    print(f"LOOK: candidate {offn:.0f} deg off-centre, template sim {sn:.2f} < "
+                          f"{identity.thr_reacq():.2f} -- centring it to check", flush=True)
                 continue
             dd, zb, i_det = p
             conf = dd[4]
@@ -668,7 +718,9 @@ try:
                     continue
                 ex, ey = pixel_to_angles((dd[0] + dd[2]) / 2, (dd[1] + dd[3]) / 2, *cam)
                 off = abs(ex) if args.no_tilt else math.hypot(ex, ey)
-                if identity.add(feat, info["t"], off):
+                sharp = info["shift_px"] is not None and info["shift_px"] < args.id_sharp_px \
+                    and dd[4] >= args.acquire_conf
+                if identity.add(feat, info["t"], off, sharp):
                     identity.set_colour(hist, blend=1.0)
                     print(f"template taken {identity.cand[0]:.1f} deg off-centre, "
                           f"{info['t'] - identity.t_lock:.1f} s after the lock", flush=True)
@@ -679,6 +731,9 @@ try:
                 integ = [0.0, 0.0]
                 what = f"RE-ACQUIRED (template sim {id_sim:.2f})" if reacq else "LOCK"
                 print(f"{what} conf {conf:.2f} at pan {zb[0]:.1f} tilt {zb[1]:.1f}", flush=True)
+                if look is not None:
+                    print("LOOK confirmed: it is the target", flush=True)
+                    look = None
                 if reacq:
                     identity.observe(id_sim)        # starts the running similarity of the new lock
                     identity.set_colour(hist, blend=1.0)    # its colour now (light may have changed meanwhile)
@@ -735,6 +790,17 @@ try:
                 z_meas, src, box_now = z_det_now, "det", det_box     # detection box moved to the current frame
         if fusion is not None and lock is not None:
             fusion.step(t, z_trk)
+
+        # ---- V4 look closer: give up on a candidate that did not pass once centred ----
+        look_block = [q for q in look_block if q[2] > t]
+        if look is not None and lock is None and t > look["t_end"]:
+            look_block.append((look["bearing"][0], look["bearing"][1], t + args.id_look_cooldown))
+            if not paused:
+                cmd = send(hdr, *look["hold"])
+                sent = 1
+            print(f"LOOK failed: not the target, back to pan {look['hold'][0]:.1f}, ignoring that direction for "
+                  f"{args.id_look_cooldown:g} s", flush=True)
+            look = None
 
         # ---- lost? ----
         if lock is not None and t - lock["t_meas"] > args.lost_s:
@@ -826,7 +892,7 @@ try:
                 print("re-centred, PAUSED (SPACE to resume)", flush=True)
             if identity is not None and any(k in ("f", "F") for k in keys):
                 identity.reset()
-                lock = None
+                lock, look, look_block = None, None, []
                 integ = [0.0, 0.0]
                 tracker.reset()
                 fusion.reset()

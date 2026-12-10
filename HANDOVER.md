@@ -1109,6 +1109,27 @@ Open: (1) V4 re-acquisition at the image edge -- e.g. after LOST turn toward the
 it is centred; (2) V3/V4 overshoot when the tracker cannot follow a small object (detections only); (3) V2 gain for
 moving targets.
 
+### 26.7 V4 template from sharp frames (2026-12-10)
+
+`bottle_v4_r4` (26.6) was not wide-lens distortion as first assumed: frame by frame, the template had been taken from a
+**motion-blurred** frame while the gimbal swung (detector score 0.14), so every sharp view of the bottle scored below the
+re-acquisition bar. Now the anchor is taken only from frames whose whole image moved < `--id-sharp-px 3` since the
+previous frame (phase correlation of 160x120 grey, ~1 ms; measured in the image -- the servo model trails the real
+gimbal by ~0.22 s, a model-speed rule still let a blurred template through) and with detector score >= `--acquire-conf`.
+Gallery entries keep the old rule (>= 0.90 to the anchor), so following a walking person still updates the gallery.
+
+| Check | before | after |
+|---|---|---|
+| live bottle, start +-35 deg, V4 x5 (`rec/bottle_v4fix3_r*`) | 4/5 held, one 17 s stall | **5/5 held, template sim 0.91-0.97, 0 rejections** |
+| replay walk_01 correct / wrong | 70% / 1% | **76% / 2%** |
+| replay walk_03 correct / wrong | 99% / 0% | 99% / 0% |
+| replay walk_02 | stays on the first-locked man | same |
+
+Also added, **off by default**: "look closer" (`--id-look-thr 0.75` to enable) -- after LOST, an off-centre candidate that
+nearly matches is centred and re-checked, a failed check turns back and blocks that direction for 8 s. Meant for the real
+but smaller edge effect (backpack 35 deg off: 0.76-0.84 vs a centred template). Not triggered in any live run yet; in
+replays (where the camera cannot turn) it turned toward the other people, so test it live before enabling.
+
 ### 26.2 Next steps for V4
 
 1. Tune `--id-thr` / `--id-track-thr` / `--id-update-thr` on the recordings with look-alikes (S-scenarios with
