@@ -1,6 +1,7 @@
 """Time TextDetector (unchanged detector.py) in full / roi / tiles modes and the CLIP colour check.
-Run from the repo root: python bench_jetson.py rec/S1_seq04"""
+Run from the repo root: python tools/bench_jetson.py rec/S1_seq04"""
 import glob
+import os
 import sys
 import time
 
@@ -8,7 +9,8 @@ import cv2
 import numpy as np
 import torch
 
-from detector import TextDetector
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (run from there)
+from detector import TextDetector  # noqa: E402
 
 seq = sys.argv[1] if len(sys.argv) > 1 else "rec/S1_seq04"
 paths = sorted(glob.glob(f"{seq}/frames/*.jpg"))[::5][:60]

@@ -1,6 +1,6 @@
 # Handover: UGV text-guided tracking (AI course project)
 
-Last updated: 2026-12-12 -- **final state: section 27; re-recorded walks + colour fix, 26.8.** 2026-12-10: **V1-V4 comparison (robot static test + simulator with the real servo), section 26.6;
+Last updated: 2026-12-13 -- **final state: section 27 (summary for the defense: `docs/FINAL_REPORT.md`); driving 26.9; prompt study 26.10.** 2026-12-10: **V1-V4 comparison (robot static test + simulator with the real servo), section 26.6;
 V4 identity fix with torso colour, 26.5.** 2026-12-09: **V4 identity check written (`track.py --variant v4`), section 26.** 2026-12-08: **Jetson on the robot, V2/V3 (`track.py`), simulator results, first driving run: see
 section 25 first.** Before that: 2026-10-24 by Zakhar (29/30 sequences recorded, `record.py` + `run_seq.sh`); 2026-10-24 midterm fixes
 (camera-jump fix, zoom for far objects, quick GT + metrics in `eval/`)
@@ -502,7 +502,7 @@ box; `colour_p` = CLIP colour probability (first-lock frames or re-check frames)
 | `track.py` | Jetson | gimbal tracking V1/V2/V3 in one script (section 25.5) |
 | `view.py` | laptop | video window + keys for a headless run on the Jetson (`--view-port`) |
 | `eval/sim_track.py` | Jetson | closed-loop V1/V2/V3 comparison on the simulator (section 25.6) |
-| `bench_jetson.py`, `trk_compare.py`, `trk_profile.py` | Jetson | detector benchmark; tracker GPU vs CPU check and profile |
+| `tools/bench_jetson.py`, `tools/trk_compare.py`, `tools/trk_profile.py` | Jetson | detector benchmark; tracker GPU vs CPU check and profile |
 | `requirements-jetson.txt` | -- | Python packages for the Jetson venv |
 | `replay_bridge.py` | laptop | fake bridge: replay a recording, or `--sim` gimbal simulation (moving target, ground truth) |
 | `record.py`, `run_seq.sh` | laptop | record every frame (+ V1 tracking) for S1-S6 |
@@ -777,7 +777,7 @@ terminal 1 also stops the tracks. If commands stop arriving, the Pi stops the tr
 | Detector, search mode with 2x2 zoom tiles | ~125 ms |
 | `laptop_approach.py` loop, camera-only run | 16 Hz (camera streams 20 fps, 47 KB JPEGs over the cable) |
 | **End-to-end latency, capture -> command at the Pi** | **median 42.7 ms, p95 52.8 ms** (954 commands; one 9 s outlier = model warm-up) |
-| Template tracker GPU vs CPU (`trk_compare.py`), small / medium / large box | 9.8 / 18.3 / 20.0 ms vs 10.4 / 34.1 / 44.9 ms, same box in 228/228 cases |
+| Template tracker GPU vs CPU (`tools/trk_compare.py`), small / medium / large box | 9.8 / 18.3 / 20.0 ms vs 10.4 / 34.1 / 44.9 ms, same box in 228/228 cases |
 | CLIP colour check, 4 boxes | ~57 ms on GPU (460 ms on the Jetson CPU) |
 
 Log: `runs/latency/approach_nodrive_1208.csv`. The tracker can run while the detector thread also uses the GPU,
@@ -951,6 +951,18 @@ compensation absorbs it -- no loss in pointing accuracy:
 | full rate | 1.35 / 2.14 | 1.35 / 2.15 | 109 / 161 |
 | 2 Hz | 1.37 / 2.11 | 1.35 / 2.12 | 109 / 161 |
 
+### 26.2 Next steps for V4
+
+1. Tune `--id-thr` / `--id-track-thr` / `--id-update-thr` on the recordings with look-alikes (S-scenarios with
+   distractors): per sequence, embed the GT box of the target and all other detections, plot same-object vs.
+   other-object similarity, pick thresholds (an `eval/` script).
+2. Robot run: two people with similar clothes, one is the target; target walks out of view and back in while the
+   other stays. Compare V3 vs V4 wrong-lock rate.
+3. Measure `id_ms` on the Jetson; if too slow, embed only candidates inside the gate when locked.
+4. The template tracker has no identity check: if it slides onto a look-alike, V4 only recovers after the detector
+   stops confirming it (`--trk-max-s`) and LOST. A faster fix: drop the tracker when `id_rej` stays > 0 while the
+   tracker is the only source.
+
 ### 26.3 First robot runs of track.py V2-V4: gimbal runaway, fixed (2026-12-09)
 
 `track.py` V2/V3/V4 had never run on the robot. First V4 run: the gimbal swung to +-180 deg pan / 90 deg tilt
@@ -1097,7 +1109,7 @@ max-step 4; `runs/sim/*_servo90_1210/`), mean absolute pointing error, deg:
 | sine 30 deg / 3 s (<= 63 deg/s) | 1 / 2 / 5 / full Hz | 28.8 / 44.0 / 42.1 / 38.2 | 18.1 / 18.3 / 18.2 / 18.0 | 11.5 / 11.6 / 11.2 / 10.8 | 11.4 / 11.3 / 11.1 / 10.9 |
 | same, detector +300 ms | 2 / full Hz | 36.3 / 36.3 | 18.2 / 18.3 | 11.7 / 11.9 | 11.5 / 11.7 |
 
-Moving target: V3/V4 ~3x better than V2 and 2-20x better than V1, insensitive to detector rate and +300 ms latency;
+Moving target: V3/V4 1.6-3x better than V2 and 2-6x better than V1, insensitive to detector rate and +300 ms latency;
 V4 = V3 (identity check costs ~50 ms detection age, no accuracy). These replace 25.6 (that simulated a 200 deg/s servo
 with kp 0.5 / max-step 15). The new gentle gains cost V2 on moving targets (6.4 vs 2.1 deg) -- V3/V4 compensate with
 the velocity feedforward. The fast sine is beyond the hardware (servo ~90 deg/s, command cap 80 deg/s).
@@ -1253,24 +1265,18 @@ What the project delivers (details in 25-26):
 - **Gimbal runaway fixed** with the measured servo model (0.22 s, 90 deg/s) and gentler gains (26.3).
 - **Driving** (`track.py --drive`, 26.9): the robot follows a person with any of V1-V4; with the faster arc steering it
   drove 79-89% of the time and turned in place only 3-11% (was 24-38%). Steering now predicts the 0.75 s body-turn delay
-  (no left-right swing in simulation; live check pending) and LOST starts a 12 s search toward where the target went.
-- **Test tooling**: `run_test.sh` (recorded robot test), `eval/score_track.py`, `eval/replay_eval.sh` + labels
-  (`eval/gt_walks.json`), `gimbal_probe.py`, simulator `--swap`.
+  (no left-right swing in simulation; the next free-play run looked fine to the operator, not measured) and LOST / ID LOST
+  start a 12 s search toward where the target went. The bridge cap can be raised to 0.5 m/s (`robot_bridge.py
+  --max-speed 0.5`, then `track.py --max-speed 0.4 --slow-dist 1.5`); not measured.
+- **Prompt study** (26.10): YOLO-World and CLIP text do not read clothing; "a person" + V4's image template is the
+  recommended setup.
+- **Test tooling**: `run_test.sh` (recorded robot test), `run_live_set.sh` (V1-V4 in a row), `eval/score_track.py`,
+  `eval/replay_eval.sh` + labels (`eval/gt_walks.json`), `eval/prompt_study.py`, `gimbal_probe.py`, simulator `--swap` /
+  `--hide`; Jetson benchmarks in `tools/`.
 
-Not done / known limits: V4's colour fix for far targets (26.9) not yet confirmed live; V1-V3 were not run on the
+Not done / known limits: V4's colour fix for far targets (26.9) confirmed in one live run only (`drive_v4_03`: no loss
+at the start, locked 25.5 of 30 s, one ID LOST near the end); V1-V3 were not run on the
 crossing / leave scenarios on the robot (only V4; all four in the driving runs); after the target
 leaves the image the template tracker clings to the background for up to 3 s (`--trk-max-s`); V3/V4 overshoot when the
 tracker cannot follow a small object; "look closer" (V4, opt-in) never tested live; prompt study (26.10) only on one
 person target in one scene -- wording does not select the person, "a person" + V4 is the recommended setup.
-
-### 26.2 Next steps for V4
-
-1. Tune `--id-thr` / `--id-track-thr` / `--id-update-thr` on the recordings with look-alikes (S-scenarios with
-   distractors): per sequence, embed the GT box of the target and all other detections, plot same-object vs.
-   other-object similarity, pick thresholds (an `eval/` script).
-2. Robot run: two people with similar clothes, one is the target; target walks out of view and back in while the
-   other stays. Compare V3 vs V4 wrong-lock rate.
-3. Measure `id_ms` on the Jetson; if too slow, embed only candidates inside the gate when locked.
-4. The template tracker has no identity check: if it slides onto a look-alike, V4 only recovers after the detector
-   stops confirming it (`--trk-max-s`) and LOST. A faster fix: drop the tracker when `id_rej` stays > 0 while the
-   tracker is the only source.

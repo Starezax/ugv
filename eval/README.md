@@ -1,4 +1,7 @@
-# eval/ -- quick ground truth, baseline and detector numbers (midterm, 2026-10-24)
+# eval/ -- ground truth, detector numbers, closed-loop and replay evaluation
+
+Midterm part (2026-10-24): quick ground truth, V1 baseline, detector benchmark, object-size study (below).
+Final part (2026-12): simulator sweep, recorded robot tests, replay evaluation, prompt study (last section).
 
 Everything here runs offline on the recordings (`rec/`, 29 sequences of the dataset; `S1_seq01` is an old test
 take and is excluded). Timings: laptop i7-12650H, CPU only.
@@ -87,3 +90,23 @@ With our lens (fx ~ 273 px) a 0.4 m object is ~22 px tall at 5 m and ~11 px at 1
 - Zoomed tiles (used in SEARCH, ~7x the time) and a zoomed crop around the last box (used in TRACK for small
   targets, ~2.5x) recover a large part. ROI uses the previous box (here from GT; on the robot the last detection).
 - Upscaling the whole frame to 1280 is not the answer: slower than ROI and worse on medium-size objects.
+
+## Final part (2026-12): V1-V4 evaluation
+
+| Script | What | Output |
+|---|---|---|
+| `sim_track.py` | closed loop on the gimbal simulator (`replay_bridge.py --sim --motion sine:AMP:PERIOD`, measured servo 90 deg/s, 0.22 s), every variant x detector rate (`--rates 1,2,5,0`, `--extra "--det-extra-ms 300"`) | mean / p90 pointing error vs ground truth, `runs/sim/<tag>/summary.json` |
+| `score_track.py` | scores one or more `track.py` logs / `rec/<name>` tests: first lock, locked / tracked share, settle time, pointing error, wobble, losses + recovery, V4 rejections; with labels correct / wrong / missed share | markdown table |
+| `replay_eval.sh` | replays recorded tests through the current `track.py` (`replay_bridge.py --orig`: recorded frame ids + gimbal angles; perception only, the camera cannot react), `REPEAT=n`, then `score_track.py` with `gt_walks.json` | `runs/replay/<tag>/` |
+| `gt_walks.json` | target box every 10th frame of `walk_01-03`, `walk_side_v4_01`, `leave_v4_01`, `cross_v4_01` (checked by eye, 276 frames) | -- |
+| `prompt_study.py` | YOLO-World wordings on the labelled walk frames: recall, first-lock right / wrong, false locks without the target, rank of the target vs others (scale-independent), CLIP text score target vs other person | `prompt_results.json` |
+
+```
+eval/replay_eval.sh mytag rec/walk_01 rec/walk_03 rec/cross_v4_01 -- --id-margin 0.05      # on the Jetson
+python eval/sim_track.py --variants v1,v2,v3,v4 --rates 1,2,5,0 --motion sine:20:6 --servo-dps 90 --servo-delay 0.22
+python eval/prompt_study.py --model ../ugv/yolov8s-worldv2.pt                              # laptop CPU, ~3 min
+```
+
+Limits: replays test perception and identity only (the recorded camera does not react to the commands; live failures
+that depend on where the camera points do not always reproduce); one scene, one target person for the people tests;
+labels by one person.

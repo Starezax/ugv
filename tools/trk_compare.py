@@ -1,5 +1,6 @@
 """Compare tracker backends: cpu (cv2.matchTemplate) vs cuda (torch FFT). Same frames, same boxes."""
 import glob
+import os
 import sys
 import time
 
@@ -7,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 
-sys.path.insert(0, ".")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (run from there)
 from tracker import TemplateTracker
 
 paths = sorted(glob.glob(f"{sys.argv[1] if len(sys.argv) > 1 else 'rec/S1_seq04'}/frames/*.jpg"))

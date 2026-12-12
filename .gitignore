@@ -13,3 +13,4 @@ venv/
 eval/sheets/
 eval/chair_sheets/
 eval/*.log
+.DS_Store

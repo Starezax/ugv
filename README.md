@@ -1,100 +1,134 @@
-# Text-guided search and approach for a UGV
+# Text-guided target tracking with a pan-tilt camera under slow open-vocabulary detection
 
-A Waveshare UGV Beast is given a text description ("a yellow chair"), searches for the object with its
-pan-tilt camera, locks on it and drives up to it. The detector is open-vocabulary (YOLO-World), so the target is
-changed by typing a sentence, without training data. The core problem is that this detector is slow on our
-hardware (~100 ms per frame on the laptop CPU, delayed by Wi-Fi), while the gimbal and the chassis need a smooth
-signal. The project builds fast components around it and measures what each one adds (V1-V4).
+A Waveshare UGV Beast keeps its pan-tilt camera locked on one object described by text ("a red backpack",
+"a person") and, optionally, drives after it. The detector is open-vocabulary (YOLO-World), so the target is changed
+by typing a sentence, without training data. The core problem: the detector is slow and its results arrive late
+(30-100 ms per frame plus transport, at most a few Hz on weak hardware), the gimbal servo lags another 0.2 s, and the
+detector only knows the class, not which of two similar objects is the target. The project builds fast components
+around the detector and measures what each one adds (V1-V4).
 
 Team: Arsen Botsko, Ivan Zarytskyi, Zakhar Veresniuk (UCU, AI course 2026). Proposal:
-`Proposal_Veresniuk_Botsko_Zarytskyi-1.pdf`. Operational details (networks, setup, tuning): `HANDOVER.md`.
+`Proposal_Veresniuk_Botsko_Zarytskyi-1.pdf`.
 
 ## Pipeline
 
 ```mermaid
 flowchart LR
-  subgraph Robot["Robot: Raspberry Pi + ESP32"]
-    CAM[USB camera 640x480, 15 fps] --> BR[robot_bridge.py<br/>timestamp at capture, JPEG]
+  subgraph Robot["UGV Beast"]
+    CAM[USB camera 640x480, 20 fps] --> BR[robot_bridge.py on the Pi<br/>timestamp at capture, JPEG,<br/>speed cap + stop watchdog]
     BR -- UART JSON T:133 / T:1 --> ESP[ESP32<br/>gimbal + tracks]
+    subgraph Jetson["Jetson Orin (on the robot)"]
+      DET[detector thread<br/>YOLO-World s, text prompt<br/>+ CLIP crop embeddings V4] --> CTRL[track.py fast loop, every frame<br/>template tracker V2+, Kalman + delay<br/>compensation V3+, identity V4,<br/>gimbal PID, chassis follow]
+    end
   end
-  subgraph Laptop
-    DET[detector.py<br/>YOLO-World, text prompt<br/>+ zoom tiles / ROI<br/>for far objects] --> CTRL[laptop_approach.py<br/>settle gating, search,<br/>gimbal + chassis control]
-  end
-  BR -- ZeroMQ tcp 5555<br/>frame + header pan/tilt --> DET
-  CTRL -- ZeroMQ tcp 5556<br/>pan/tilt, L/R --> BR
+  BR -- ZeroMQ 5555, cable<br/>frame + header --> DET
+  BR --> CTRL
+  CTRL -- ZeroMQ 5556<br/>pan/tilt, L/R --> BR
+  CTRL -- 5560 annotated video --> VIEW[laptop: view.py<br/>video + keys]
 ```
 
-State machine in `laptop_approach.py`: `SEARCH` (stop-and-look gimbal sweep with zoomed tiles: first around the
-area where the target was last seen, then a full sweep, then a short chassis spin) -> `CONFIRM` (strict first lock:
-higher score, CLIP check of the colour word, same object in 3 of 6 frames, standing still) -> `TRACK` (relaxed:
-weaker boxes next to the target and a template tracker count, other objects are ignored)
-(gimbal centres the target, chassis turns toward the bearing and drives) -> `ARRIVED`: the distance to the
-object's base on the floor, from camera height + gimbal tilt + calibrated angle of the box bottom
-(d = cam_height / tan(angle below horizon)), is <= `--arrive-dist` (0.45 m); slows down over the last
-`--slow-dist`. Safety stop: box height / image height >= `--arrive-ratio` (0.85). Up to `--miss-frames` missed frames are ignored, up to `--lost-frames` the robot holds still (`LOST`),
-then it searches again, starting where the target was last seen.
+End-to-end: detector 32 ms on the Jetson GPU (102 ms on a laptop CPU); capture -> command at the Pi 43 ms median,
+53 ms p95.
 
-## Variants (study design from the proposal)
+## Variants (`track.py --variant v1|v2|v3|v4`, all in one script, same detector and log format)
 
-| Variant | What | Status |
-|---|---|---|
-| V1 | gimbal driven directly by the latest detection (baseline) | done, measured below |
-| V1 + approach | search + drive to the object, settle gating, zoom for far objects | done, needs robot runs |
-| V2 | + CSRT tracker between detections + PID, detector in its own thread | after midterm |
-| V3 | + Kalman filter with delay compensation (late detections applied at capture time) | after midterm |
-| V4 | + CLIP identity check on re-acquisition (template + text) | after midterm; text-only CLIP check tried (`--attr-check`), not general |
+| Variant | What it adds |
+|---|---|
+| V1 | baseline: each detection moves the gimbal by gain x error, with settle gating (wait until the servo has arrived) |
+| V2 | detector in its own thread; template tracker (GPU) on every frame between detections; PID every frame |
+| V3 | constant-velocity Kalman filter per axis with delay compensation: a late detection is applied at its capture time and the newer tracker measurements are replayed; velocity feedforward |
+| V4 | V3 + identity: CLIP image template of the locked object (taken from a sharp, centred frame) + torso colour; rejects look-alikes while locked (ID LOST) and re-acquires only the same object |
 
-## Results so far (midterm)
+Shared: a measured servo model (image moves 0.22 s after the command, ~90 deg/s), jump gate against impossible
+measurements, search after a loss (gimbal sweep, or chassis turn with `--drive`) toward where the target went.
 
-Data: 30 recorded sequences, 6 scenarios x 5 (S1 slow, S2 fast, S3 occlusion, S4 target leaves the frame,
-S5 distractor of the same class, S6 low light), 2 rooms, 20 s each at 15 fps, recorded while V1 drove the gimbal.
-Quick ground truth: one frame every 2 s (308 frames), the target box chosen by hand among detector candidates
-(`eval/candidates.py`, `eval/make_gt.py`). Full CVAT annotation is planned.
+`--drive` (any variant): the chassis follows the target -- turns toward it in arcs, drives until the target's base on
+the floor is `--follow-dist` (1.0 m) away (ground distance from camera height + tilt + the calibrated box bottom). The
+turn uses a Smith predictor for the measured 0.75 s body-turn -> image delay (without it the robot swung left-right).
 
-**V1 baseline (closed loop, 298 labelled frames):** target in frame 92% overall (S4 "leaves the frame": 71%),
-centring error 13.3 deg mean / 46 deg p95; only 33% of frames near the centre in S2 (fast motion).
+## Results
 
-**Detector choice (open loop, laptop CPU):** YOLO-World v2 **s** at 640 -- 102 ms/frame, correct lock 78%.
-m / l / x: 265 / 551 / 806 ms and 74 / 50 / 57% at the same threshold; 1280 input: 425 ms, 59%;
-OWLv2 (the proposal's heavier alternative): 4.2 s, 41% (best in low light, but locks on look-alikes); OWL-ViT: 12%. When the
-target is not in view, s640 still reports a "dark box" in 76% of frames -> wrong locks, the motivation for V4.
+**Detector choice** (laptop CPU, 298 hand-checked frames of 29 recorded sequences): YOLO-World v2 **s @640** --
+102 ms, correct lock 78%; m / l / x 265-806 ms and 50-74%; 1280 input 425 ms / 59%; OWLv2 4.2 s / 41% (locks on
+look-alikes); OWL-ViT 12%. Without the target in view it still reports something in 76% of frames -> the reason for V4.
 
-**Far objects (object-size study):** correct lock of V1 drops to 27% for 20-40 px boxes and 3% below 20 px
-(~5 m and ~10 m for a 0.4 m object). Zoomed tiles in SEARCH: 44% / 22%; zoomed crop around the target in TRACK:
-60% / 44%; at ~7x / ~2.5x the time per frame (`eval/README.md`).
+**V1 baseline on the recordings** (S1 slow ... S6 low light): target in frame 92%, centring error 13.3 deg mean,
+46 deg p95; 71% in frame when the target leaves and returns (S4).
 
-**Approach mode fixes (2026-10-24, need robot runs):** the camera jumps (one missed detection swung the gimbal
-55 deg, 14 jumps > 20 deg in a 40 s log) came from using frames taken while the gimbal was still moving; fixed.
-Arrival is now by ground distance (stop ~0.45 m from the object) instead of box size (stopped ~1.2 m from a chair).
+**Static target on the robot** (bottle 2 m away, gimbal starts 35 deg off, 5 runs each):
 
-Details, method and limits: `eval/README.md`.
+| Variant | settle time median | pointing error mean / p90 | command wobble pan |
+|---|---|---|---|
+| V1 | 2.0 s | 1.31 / 2.94 deg | 1.01 deg |
+| V2 | **1.0 s** | **0.83 / 1.47 deg** | **0.58 deg** |
+| V3 | 2.9 s | 0.87 / 1.65 deg | 1.45 deg |
+| V4 | 1.9 s (4/5 held; 5/5 after the sharp-template fix) | 0.94 / 1.73 deg | 0.98 deg |
+
+**Moving target, closed-loop simulator with the measured servo** (mean pointing error, deg; detector at 1 / 2 / 5 Hz /
+full rate):
+
+| Motion | V1 | V2 | V3 | V4 |
+|---|---|---|---|---|
+| sine 20 deg / 6 s (<= 21 deg/s) | 13.1 / 9.7 / 7.1 / 3.9 | 6.4 at any rate | **2.2** at any rate | 2.2 |
+| sine 30 deg / 3 s (<= 63 deg/s) | 28.8-44.0 | 18.0-18.3 | **10.8-11.6** | 10.9-11.4 |
+| same, detector +300 ms late | 36.3 | 18.2 | 11.7 | 11.5 |
+
+On a moving target V3/V4 are 1.6-3x better than V2 and 2-6x better than V1, and do not depend on the detector rate
+or latency; V1 depends on both. On a static target V2 is best (the velocity lead adds a little wobble).
+
+**Look-alikes (V4, people)**: replayed crossing test (a second person walks in front of the target), correct / wrong
+lock share: 55 / 35% before the identity fix -> **99 / 0%** with CLIP running similarity + torso colour. Live: walking
+sideways 98% correct, look-alike walks past 100%, crossing 51% (switched on the 3rd crossing; mechanism found in the
+log and fixed: the reference colour no longer follows mixed crops).
+
+**Driving**: with arc steering the robot drove forward 79-89% of the time while following a walking person (stop-and-turn
+version: 61-75% forward, 24-38% turning in place).
+
+**Prompt study** (276 labelled frames, a person among other people): attribute words ("a person in a black jacket")
+do not make YOLO-World or CLIP pick the described person -- the prompt describing the *other* man picks the target as
+often (75 vs 74%); they only lower all scores (recall 100 -> 71%). Recommended: "a person" + V4's image template.
+
+Method details and limits: `eval/README.md`.
 
 ## Repository
 
 | File | Runs on | Purpose |
 |---|---|---|
-| `robot_bridge.py` | Pi | camera stream, command forwarding, latency log, track speed cap + stop watchdog |
-| `laptop_v1.py` | laptop | V1 baseline (gimbal only) |
-| `record.py`, `run_seq.sh` | laptop | record every frame (+ V1 tracking) for the S1-S6 sequences |
-| `laptop_approach.py` | laptop | search + gimbal + chassis approach (`--headless --duration` for tests) |
-| `detector.py` | laptop | YOLO-World text detector + zoom tiles / ROI for far objects, optional CLIP attribute check |
-| `tracker.py` | laptop | template tracker that bridges a few detector misses (first step toward V2) |
-| `replay_bridge.py` | laptop | fake bridge streaming a recording; `--sim` = crude gimbal simulation for search/track tests |
-| `calibrate.py` | laptop | checkerboard calibration -> `calib.npz` (fx ~ 273 px, HFOV ~ 100 deg) |
-| `eval/` | laptop | ground truth, detector benchmark, metrics (`eval/README.md`) |
+| `robot_bridge.py` | Pi | camera stream with capture timestamps, command forwarding to the ESP32, latency log, track speed cap + stop watchdog |
+| `track.py` | Jetson (or laptop) | V1-V4 gimbal tracking, optional `--drive`; `--headless --view-port 5560` for `view.py` |
+| `detector.py` | Jetson / laptop | YOLO-World wrapper (full / tiles / ROI), CLIP crop embeddings and colour check |
+| `tracker.py` | Jetson / laptop | template tracker (normalised correlation, CUDA backend) |
+| `view.py` | laptop | video window + keys for a headless run (SPACE pause, `c` stop + centre, `f` forget the target, `q` quit) |
+| `run_test.sh`, `run_live_set.sh` | Jetson | recorded robot test (track.py + every frame to `rec/<name>/`); V1-V4 in a row |
+| `record.py`, `run_seq.sh` | laptop | recording of the S1-S6 sequences (V1 tracking + every frame) |
+| `replay_bridge.py` | any | fake bridge: replay a recording (`--orig` = recorded gimbal angles), or `--sim` gimbal simulator (`--motion`, `--hide`, `--swap`) |
+| `gimbal_probe.py` | Jetson | measures the real servo delay / speed from the image |
+| `calibrate.py`, `calib.npz` | laptop | checkerboard calibration (fx ~ 273 px, HFOV ~ 100 deg) |
+| `laptop_v1.py`, `laptop_approach.py` | laptop | first versions: V1 baseline and search-and-approach mode (midterm) |
+| `eval/` | any | ground truth, detector benchmark, metrics, simulator sweep (`sim_track.py`), test scoring (`score_track.py`), replay evaluation (`replay_eval.sh`), prompt study |
+| `tools/` | Jetson | detector and tracker benchmarks |
+| `runs/` | -- | robot run logs and simulator results |
 
 ## Quick start
 
+On the robot's Pi (the bridge does not start at boot):
 ```
-pip install -r requirements.txt
-# robot (ssh ws@192.168.50.5):  pkill -f app.py; ~/ugv_rpi/ugv-env/bin/python ~/robot_bridge.py
-python laptop_approach.py --robot 192.168.50.5 --prompt "a yellow chair" --no-drive   # gimbal only first
-python laptop_approach.py --robot 192.168.50.5 --prompt "a yellow chair"
-# without the robot:
-python replay_bridge.py --seq rec/S1_seq04 --loop &
-python laptop_approach.py --robot 127.0.0.1 --prompt "a yellow chair" --no-drive --headless --duration 20
-# metrics
-python eval/run_detectors.py && python eval/metrics.py
+pkill -f "[a]pp.py"          # the stock Waveshare app holds the serial port
+nohup ~/ugv_rpi/ugv-env/bin/python ~/robot_bridge.py --serial /dev/ttyAMA0 > ~/bridge.log 2>&1 &
+```
+On the Jetson (venv from `requirements-jetson.txt`, weights `yolov8s-worldv2.pt` and CLIP ViT-B/32 in `weights/clip/`):
+```
+venv/bin/python track.py --robot 10.0.0.1 --variant v4 --prompt "a person" --headless --view-port 5560
+venv/bin/python track.py --robot 10.0.0.1 --variant v4 --prompt "a person" --headless --view-port 5560 --drive
+```
+On the laptop: `python view.py --host <jetson address>`.
+
+Without the robot:
+```
+python replay_bridge.py --seq rec/walk_03 --orig --fps 20 &
+python track.py --robot 127.0.0.1 --variant v4 --prompt "a person" --start-paused --duration 30
+python replay_bridge.py --seq rec/S1_seq04 --sim --world-pan 20 --hide 40:45 &      # simulated gimbal
+python track.py --robot 127.0.0.1 --variant v3 --prompt "a person" --duration 40
 ```
 
-Recordings (400 MB) are not in git; download them from the team Google Drive and link or unpack them as `rec/`.
+Recordings (`rec/`, every camera frame) are not in git; they are on the team Google Drive and on the Jetson.

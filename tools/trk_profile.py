@@ -1,12 +1,13 @@
 """Profile tracker.py on the Jetson: time per update() at small / medium / large boxes, and the parts of it."""
 import glob
+import os
 import sys
 import time
 
 import cv2
 import numpy as np
 
-sys.path.insert(0, ".")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (run from there)
 from tracker import TemplateTracker
 
 frames = [cv2.imread(p) for p in sorted(glob.glob("rec/S1_seq04/frames/*.jpg"))[::3][:40]]
