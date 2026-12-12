@@ -35,7 +35,7 @@ for seq in "${SEQS[@]}"; do
     n=$(ls "$seq/frames" | wc -l)
     dur=$("$PY" -c "print($n / 20.0 + 2.0)")
     for rep in $(seq 1 "$REPEAT"); do
-        log=$OUT/$name$( [[ $REPEAT -gt 1 ]] && echo "_$rep" ).csv
+        if [[ $REPEAT -gt 1 ]]; then log=$OUT/${name}_$rep.csv; else log=$OUT/$name.csv; fi
         "$PY" -u "$TRACK" --robot 127.0.0.1 --prompt "$prompt" --variant "$VARIANT" --headless --duration "$dur" \
             --log "$log" "${EXTRA[@]}" > "${log%.csv}_stdout.txt" 2>&1 &
         trk=$!

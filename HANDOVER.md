@@ -1159,6 +1159,50 @@ followed the wrong man, the replay's first lock differs), so the fix rests on th
 Margin stays 0.07 (0.05 costs walk_01 ~10 points). With "a person" and two people side by side the first lock is a coin
 toss -- name the target ("a person in black").
 
+### 26.9 Driving: `track.py --drive` with V1-V4 (2026-12-12)
+
+`track.py --drive` (any variant) makes the chassis follow the target: turn so the target's pan goes to 0, drive until its
+base on the floor is `--follow-dist` (1.0 m) away (ground-plane distance from the box's bottom edge, `--cam-height`), box
+height >= 85% = safety stop. Drives only while locked on a fresh measurement; stops on LOST / ID LOST / pause; SPACE pauses
+(tracks stop), c stops + re-centres, q quits; the bridge caps 0.25 m/s and stops the tracks if commands stop for 1.5 s.
+`--max-speed` default 0.25 (= the bridge cap). Log columns `drive_l`, `drive_r`, `dist_m`. `run_live_set.sh` runs one
+scenario with V1-V4 in a row (Enter between runs).
+
+Live runs, one person walking around incl. sideways (`rec/drive_v*_01`, `_02`):
+
+| Version | run 1 (laptop_approach turning: 0.002 / 0.035, stop beyond 12 deg) forward / turn in place | run 2 (0.004 / 0.08, arcs) |
+|---|---|---|
+| V1 | 62% / 35% | 89% / 3% |
+| V2 | 61% / 38% | 88% / 11% |
+| V3 | 70% / 30% | 79% / 3% |
+| V4 | 75% / 24% | 47% / 0% (stood 53%: lost the person, below) |
+
+Run 1 stopped to turn whenever the person was > 12 deg off and turned at most ~20 deg/s; now `--k-turn 0.004`,
+`--max-turn 0.08` (~45 deg/s), forward speed fades out toward `--align-deg 40` (drives in arcs) and is reduced so forward +
+turn stays within the bridge cap. V3/V4 needed less turning in place in run 1 (their prediction keeps the target nearer
+the centre).
+
+`drive_v4_02`: V4 dropped the person (ID LOST) when he walked far away -- a ~100 px box gave a torso patch of mostly
+background, the colour "changed" -- and the frozen reference colour then blocked re-locking for 18 s. Fix: colour only from
+boxes >= `--id-colour-min-px 120`; the reference counts only if updated within `--id-colour-fresh 5` s (a stale or
+missing one neither confirms ID LOST nor blocks re-acquisition; CLIP + 2 confirmations decide). Replays: walks unchanged
+within noise (walk_03 99/0, walk_side 93/0, cross 65-80 / 11-22), drive recordings locked 84-100% with either version; the
+live loss does not reproduce in the replay (recorded camera stopped following), so it needs a live V4 drive to confirm.
+Also fixed: `eval/replay_eval.sh` exited silently with REPEAT=1.
+
+**Swinging and search (4-min free play run, V4 `--drive`, no recording).** After ~90 s the chassis and camera swung
+left-right +-40-50 deg with a 2.5-3 s period and kept doing so. Cross-correlating the turn command with the target-pan rate
+(play log + `drive_v*_02`) gives a body-turn -> image delay of **0.75 s** at **~550 deg/s per m/s** track difference.
+With `--k-turn 0.004` the loop gain is 2.2 /s, gain x delay = 1.65 > pi/2: past the stability limit, so one fast turn
+starts a limit cycle that `--max-turn` only bounds (a 0.75 s-delay simulation, `yawsim`, reproduces it). Fix: a Smith
+predictor -- the turn is computed on the target pan minus the body turn sent in the last `--turn-pred 0.6` s
+(`--turn-dps 550`). In the simulation it settles a 40 deg step in ~1.6 s without overshoot for plant delays 0.5-0.75 s
+and gains 450-650; not yet confirmed live.
+On LOST the tracker used to hold still. Now it searches for `--search-s 12` s in the direction the target went (sign of
+its last pan velocity, else of its last pan): with `--drive` the chassis turns at `--search-turn 0.04` (~22 deg/s) and the
+gimbal looks `--search-pan 40` deg ahead; gimbal-only it sweeps at `--search-dps 30` between +-`--search-range 90`.
+Not after ID LOST. Gimbal simulator (`replay_bridge.py --sim --hide`): LOST -> search -> re-acquired, V3 and V4.
+
 ## 27. Final state (2026-12-12)
 
 What the project delivers (details in 25-26):
@@ -1171,10 +1215,14 @@ What the project delivers (details in 25-26):
 - **Look-alikes, V4** (26.5-26.8): replayed crossing 55% -> 99% correct on walk_03; live: walk_side 98%, leave 100%,
   cross 51% (failure analysed and fixed, 26.8).
 - **Gimbal runaway fixed** with the measured servo model (0.22 s, 90 deg/s) and gentler gains (26.3).
+- **Driving** (`track.py --drive`, 26.9): the robot follows a person with any of V1-V4; with the faster arc steering it
+  drove 79-89% of the time and turned in place only 3-11% (was 24-38%). Steering now predicts the 0.75 s body-turn delay
+  (no left-right swing in simulation; live check pending) and LOST starts a 12 s search toward where the target went.
 - **Test tooling**: `run_test.sh` (recorded robot test), `eval/score_track.py`, `eval/replay_eval.sh` + labels
   (`eval/gt_walks.json`), `gimbal_probe.py`, simulator `--swap`.
 
-Not done / known limits: V1-V3 were not run on the walking / crossing scenarios on the robot (only V4); after the target
+Not done / known limits: V4's colour fix for far targets (26.9) not yet confirmed live; V1-V3 were not run on the
+crossing / leave scenarios on the robot (only V4; all four in the driving runs); after the target
 leaves the image the template tracker clings to the background for up to 3 s (`--trk-max-s`); V3/V4 overshoot when the
 tracker cannot follow a small object; "look closer" (V4, opt-in) never tested live; prompt study (YOLO-World wording)
 not done beyond the notes in 25.8 / 26.6 ("a vacuum flask" for a metal bottle, colour + class for people).
