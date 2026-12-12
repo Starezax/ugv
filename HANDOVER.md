@@ -1201,7 +1201,43 @@ and gains 450-650; not yet confirmed live.
 On LOST the tracker used to hold still. Now it searches for `--search-s 12` s in the direction the target went (sign of
 its last pan velocity, else of its last pan): with `--drive` the chassis turns at `--search-turn 0.04` (~22 deg/s) and the
 gimbal looks `--search-pan 40` deg ahead; gimbal-only it sweeps at `--search-dps 30` between +-`--search-range 90`.
-Not after ID LOST. Gimbal simulator (`replay_bridge.py --sim --hide`): LOST -> search -> re-acquired, V3 and V4.
+Gimbal simulator (`replay_bridge.py --sim --hide`): LOST -> search -> re-acquired, V3 and V4.
+Two more play runs (V4 `--drive`, 4 min + 1 min): most losses were **ID LOST**, not LOST -- the torso colour fell from
+0.95 to ~0.1 within 2 s (turning round / light) and CLIP to 0.80 -- after which the one person in view (Ivan) scored
+0.80-0.83 against the 0.85 re-acquisition bar and was rejected for 13-22 s, standing still. Now: the search also starts
+after ID LOST if not re-acquired within `--search-idlost-wait 2` s, and the bar sinks `--id-relax 0.01`/s while lost
+(to `--id-thr-min 0.78`). Replays (REPEAT=2, relax off vs on): walk_01 correct 69/47 -> 64/73%, walk_03 / walk_side /
+cross unchanged; the bad repeats (walk_02_1, leave_1) come from the first lock landing on the other man (walk_02, no
+loss at all) or from re-locks that scored >= 0.86 and passed the old bar too (leave) -- not from the lower bar.
+
+### 26.10 Prompt study (`eval/prompt_study.py`, 2026-12-12)
+
+Which wording makes YOLO-World pick the right person? 276 labelled walk frames (`eval/gt_walks.json`, target = Ivan in
+a black jacket; another man in a grey t-shirt, other people, a dark coat on a rack), yolov8s-worldv2 at 640, as
+track.py. Results in `eval/prompt_results.json`:
+
+| prompt | recall | 1st lock right / wrong | wrong, >= 2 people | false lock, target absent | target ahead of others | CLIP text: target higher |
+|---|---|---|---|---|---|---|
+| a person | 100 | 74 / 26 | 34 | 80 | 73 | 57 |
+| a man | 84 | 47 / 29 | 37 | 10 | 57 | 62 |
+| a person in black | 100 | 69 / 30 | 38 | 50 | 68 | 44 |
+| a person in a black t-shirt | 77 | 64 / 15 | 20 | 20 | 72 | 63 |
+| a person in a black jacket | 71 | 59 / 5 | 7 | 20 | 74 | 39 |
+| a person in a grey t-shirt (the OTHER man's look) | 68 | 59 / 4 | 5 | 10 | 75 | 69 |
+| a pedestrian | 43 | 14 / 2 | 2 | 0 | 76 | 63 |
+
+(%; "target ahead" = frames where the target and something else are both detected down to conf 0.01, % with the target
+scoring higher -- independent of the confidence scale; CLIP = V4's `--id-text-w` term, target crop vs the other person's.)
+
+- **Neither YOLO-World nor CLIP reads the clothes here.** The control prompt describing the other man picks the target
+  as often as the one describing the target (75 vs 74% ahead; CLIP 69 vs 39%). The target wins ~3 of 4 frames with
+  any person prompt because he is nearer / bigger / more central.
+- **Attribute prompts only lower all scores.** Fewer wrong boxes pass the 0.15 lock threshold (26 -> 5% wrong) but the
+  target is lost as well (recall 100 -> 71%) -- that is more LOST events while following, not better identity.
+- "a person in black" also fires on the dark coat (false lock 50% of the frames without the target).
+- Recommendation: prompt **"a person"** (all frames, highest confidence) and let V4's image template keep the identity
+  -- with the attribute prompts used in the play runs ("a person in a black t-shirt", recall 77%) the detector missed
+  the target in ~1 frame in 4. Limits: one target, one scene, 276 frames, 10 without the target.
 
 ## 27. Final state (2026-12-12)
 
@@ -1224,8 +1260,8 @@ What the project delivers (details in 25-26):
 Not done / known limits: V4's colour fix for far targets (26.9) not yet confirmed live; V1-V3 were not run on the
 crossing / leave scenarios on the robot (only V4; all four in the driving runs); after the target
 leaves the image the template tracker clings to the background for up to 3 s (`--trk-max-s`); V3/V4 overshoot when the
-tracker cannot follow a small object; "look closer" (V4, opt-in) never tested live; prompt study (YOLO-World wording)
-not done beyond the notes in 25.8 / 26.6 ("a vacuum flask" for a metal bottle, colour + class for people).
+tracker cannot follow a small object; "look closer" (V4, opt-in) never tested live; prompt study (26.10) only on one
+person target in one scene -- wording does not select the person, "a person" + V4 is the recommended setup.
 
 ### 26.2 Next steps for V4
 

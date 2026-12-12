@@ -60,7 +60,7 @@ shows in the image ~0.75 s later (measured), so the turn is computed on the pan 
 already sent have happened (--turn-pred, --turn-dps), else the chassis swings left-right (play run 2026-12-12).
 Search (--search-s): on LOST the camera looks on in the direction the target went -- with --drive the chassis turns
 that way and the gimbal looks ahead (--search-pan), gimbal-only it sweeps (--search-dps, --search-range) -- and holds
-after --search-s. Not after ID LOST (the target is likely next to the look-alike).
+after --search-s. After ID LOST it starts only if the target is not re-acquired within --search-idlost-wait s.
 --start-paused never moves the gimbal (offline replays of recordings, eval/replay_eval.sh).
 """
 import os
@@ -168,6 +168,11 @@ ap.add_argument("--id-colour-thr", type=float, default=0.35,
                 help="V4: torso colour correlation with the target's recent colour below this confirms a look-alike "
                      "(ID LOST needs both CLIP and colour); 0 = CLIP only")
 ap.add_argument("--id-ref-n", type=int, default=60, help="V4: typical level = median of this many recent similarities")
+# play runs 2026-12-12 (--drive): after ID LOST the person stayed in view alone at template sim 0.80-0.83 and was
+# rejected for 13-22 s (bar 0.85) -- the bar now sinks while the target stays lost
+ap.add_argument("--id-relax", type=float, default=0.01,
+                help="V4: the re-acquisition bar drops this much per second lost (0 = fixed bar)")
+ap.add_argument("--id-thr-min", type=float, default=0.78, help="V4: ... but not below this")
 ap.add_argument("--id-confirm", type=int, default=2,
                 help="V4: re-acquisition needs the same candidate to match in this many detections in a row")
 ap.add_argument("--id-sharp-px", type=float, default=3.0,
@@ -191,7 +196,8 @@ ap.add_argument("--id-max-cands", type=int, default=6,
 # driving (--drive): chassis follows the target; defaults from laptop_approach.py (robot runs 2026-10-24 / 12-08)
 ap.add_argument("--drive", action="store_true", help="drive the chassis after the target (default: gimbal only)")
 ap.add_argument("--max-speed", type=float, default=0.25,
-                help="m/s forward; 0.25 = the bridge's hard cap (robot_bridge.py --max-speed), so the fastest allowed")
+                help="m/s per track; the bridge caps it (robot_bridge.py --max-speed, default 0.25; the ESP32 takes up "
+                     "to 0.5). Faster: start the bridge with --max-speed 0.5 and give --slow-dist 1.5 so it brakes in time")
 # turning: drive_v*_01 (2026-12-12) with 0.002 / 0.035 (~20 deg/s) turned in place 24-38% of the time while a person
 # walked sideways -- the robot stopped instead of following
 ap.add_argument("--k-turn", type=float, default=0.004, help="track speed difference per degree of target pan")
@@ -215,6 +221,9 @@ ap.add_argument("--turn-pred", type=float, default=0.6,
                 help="s; turn on the target pan minus the body turn sent but not yet visible in this window; 0 = off")
 ap.add_argument("--turn-dps", type=float, default=550.0, help="body turn rate per m/s of track speed difference, deg/s")
 ap.add_argument("--search-s", type=float, default=12.0, help="s; on LOST look for the target this long; 0 = just hold")
+ap.add_argument("--search-idlost-wait", type=float, default=2.0,
+                help="s; after ID LOST search only if not re-acquired within this (the target is likely nearby); "
+                     "<0 = never search after ID LOST")
 ap.add_argument("--search-turn", type=float, default=0.04,
                 help="--drive search: track speed difference (0.04 = ~22 deg/s; faster blurs the frames)")
 ap.add_argument("--search-pan", type=float, default=40.0, help="--drive search: gimbal looks this far ahead, deg")
@@ -426,6 +435,7 @@ class Identity:
         self.reacq = None                           # re-acquisition candidate: (pan, tilt, t, matches in a row)
         self.colour = None                          # recent torso colour histogram of the target
         self.t_colour = None                        # capture time of its last update
+        self.t_lost = None                          # when the lock was lost (LOST / ID LOST), for --id-relax
 
     def ready(self):
         return self.anchor is not None
@@ -445,9 +455,12 @@ class Identity:
         """typical similarity of the target to its template (None until there are 10 values)."""
         return float(np.median(self.levels)) if len(self.levels) >= 10 else None
 
-    def thr_reacq(self):
+    def thr_reacq(self, t=None):
         lv = self.level()
-        return args.id_thr if lv is None else max(args.id_thr, lv - args.id_margin)
+        thr = args.id_thr if lv is None else max(args.id_thr, lv - args.id_margin)
+        if t is not None and self.t_lost is not None and args.id_relax > 0:
+            thr = max(min(thr, args.id_thr_min), thr - args.id_relax * max(0.0, t - self.t_lost))
+        return thr
 
     def new_track(self):
         self.ema, self.reacq = None, None
@@ -611,6 +624,12 @@ t_start = time.monotonic()
 first = True
 
 
+def search_dir(seen):
+    """+1 / -1: the way the target went (its last pan velocity if clear, else the side it was last seen on)."""
+    lp, lv = seen
+    return (1.0 if lv > 0 else -1.0) if abs(lv) > 10.0 else (1.0 if lp >= 0 else -1.0)
+
+
 def send_drive(v, turn):
     """v = forward m/s, turn > 0 rotates the body toward positive pan. Zero unless --drive and not paused."""
     if not args.drive or paused:
@@ -663,7 +682,7 @@ def pick(dets, frame_real, cam, expect, gate=None, ids=None, dframe=None, t_fram
             else:
                 if dd[4] < args.id_reacq_conf:
                     continue
-                if s is None or s < identity.thr_reacq():
+                if s is None or s < identity.thr_reacq(t_frame):
                     rejected += 1
                     off = math.hypot(b[0] - frame_real[0], 0 if args.no_tilt else b[1] - frame_real[1])
                     if s is not None and s >= args.id_look_thr and off > args.id_look_deg \
@@ -768,7 +787,7 @@ try:
                     t_ready = t + args.servo_delay + move / args.servo_dps + 0.3
                     look = {"bearing": bn, "hold": hold, "t_ready": t_ready, "t_end": t_ready + args.id_look_s}
                     print(f"LOOK: candidate {offn:.0f} deg off-centre, template sim {sn:.2f} < "
-                          f"{identity.thr_reacq():.2f} -- centring it to check", flush=True)
+                          f"{identity.thr_reacq(info['t']):.2f} -- centring it to check", flush=True)
                 continue
             dd, zb, i_det = p
             conf = dd[4]
@@ -797,6 +816,9 @@ try:
                     tracker.reset()
                     fusion.reset()
                     identity.new_track()
+                    identity.t_lost = info["t"]
+                    if args.search_s > 0 and args.search_idlost_wait >= 0 and last_seen is not None and not paused:
+                        search = {"t0": t + args.search_idlost_wait, "dir": search_dir(last_seen)}
                     continue
                 ex, ey = pixel_to_angles((dd[0] + dd[2]) / 2, (dd[1] + dd[3]) / 2, *cam)
                 off = abs(ex) if args.no_tilt else math.hypot(ex, ey)
@@ -820,6 +842,7 @@ try:
                     print("LOOK confirmed: it is the target", flush=True)
                     look = None
                 if reacq:
+                    identity.t_lost = None
                     identity.observe(id_sim)        # starts the running similarity of the new lock
                     identity.set_colour(hist, info["t"], blend=1.0)  # its colour now (light may have changed)
             lock["t_det"] = info["t"]
@@ -889,11 +912,11 @@ try:
 
         # ---- lost? ----
         if lock is not None and t - lock["t_meas"] > args.lost_s:
+            if identity is not None:
+                identity.t_lost = t
             if args.search_s > 0 and last_seen is not None and not paused:
-                lp, lv = last_seen
-                search = {"t0": t, "dir": (1.0 if lv > 0 else -1.0) if abs(lv) > 10.0 else (1.0 if lp >= 0 else -1.0)}
-                print(f"LOST (no measurement for {t - lock['t_meas']:.1f} s), searching toward pan "
-                      f"{'+' if search['dir'] > 0 else '-'}", flush=True)
+                search = {"t0": t, "dir": search_dir(last_seen)}
+                print(f"LOST (no measurement for {t - lock['t_meas']:.1f} s)", flush=True)
             else:
                 print(f"LOST (no measurement for {t - lock['t_meas']:.1f} s), holding", flush=True)
             lock = None
@@ -947,7 +970,11 @@ try:
             if lock is None and look is None and not paused:
                 print(f"search: not found in {args.search_s:g} s, holding", flush=True)
             search = None
-        if search is not None:
+        searching = search is not None and t >= search["t0"]
+        if searching:
+            if not search.get("said"):
+                search["said"] = True
+                print(f"searching toward pan {'+' if search['dir'] > 0 else '-'} for {args.search_s:g} s", flush=True)
             sd = search["dir"]
             if args.drive:
                 goal = sd * args.search_pan
@@ -969,7 +996,7 @@ try:
             while turn_hist and turn_hist[0][0] <= t - args.turn_pred:
                 turn_hist.popleft()
             turn_pending = args.turn_dps * sum(tu * dtu for _, tu, dtu in turn_hist)
-            if search is not None:
+            if searching:
                 turn = search["dir"] * args.search_turn
             elif lock is not None and not paused and look is None and t - lock["t_meas"] <= args.drive_meas_age:
                 brg = est if est is not None else z_meas
@@ -1010,7 +1037,7 @@ try:
                 c = (0, 255, 0) if src == "det" else (255, 200, 0)
                 cv2.rectangle(frame, (int(box_now[0]), int(box_now[1])), (int(box_now[2]), int(box_now[3])), c, 2)
             cv2.drawMarker(frame, (int(cam[2]), int(cam[3])), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
-            state = "PAUSED" if paused else ("LOCKED " + src if lock else ("SEARCHING" if search else "no target"))
+            state = "PAUSED" if paused else ("LOCKED " + src if lock else ("SEARCHING" if searching else "no target"))
             if args.drive:
                 state += f"  drive L {drv_l or 0:+.2f} R {drv_r or 0:+.2f}" + (f" {dist:.1f} m" if dist is not None else "")
             if identity is not None:
