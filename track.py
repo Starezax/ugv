@@ -141,6 +141,10 @@ ap.add_argument("--id-margin", type=float, default=0.07,
                 help="V4: running similarity this far below the target's typical level = look-alike (ID LOST); "
                      "also lowers the re-acquisition bar to (typical - margin)")
 ap.add_argument("--id-ema", type=float, default=0.3, help="V4: weight of a new detection in the running similarity")
+ap.add_argument("--id-colour-update", type=float, default=0.7,
+                help="V4: the target's reference colour follows a detection only if it matches at least this well AND "
+                     "CLIP is at the target's usual level (cross_v4_01: updating at >= 0.35 let the reference drift onto "
+                     "the man crossing in front, then the colour check approved the switch)")
 ap.add_argument("--id-colour-thr", type=float, default=0.35,
                 help="V4: torso colour correlation with the target's recent colour below this confirms a look-alike "
                      "(ID LOST needs both CLIP and colour); 0 = CLIP only")
@@ -724,8 +728,10 @@ try:
                     identity.set_colour(hist, blend=1.0)
                     print(f"template taken {identity.cand[0]:.1f} deg off-centre, "
                           f"{info['t'] - identity.t_lock:.1f} s after the lock", flush=True)
-                elif reacq and lock is not None and (id_col is None or id_col >= args.id_colour_thr):
-                    identity.set_colour(hist)               # follow slow light / pose changes of the target
+                elif reacq and lock is not None and hist is not None and (
+                        identity.colour is None or (id_col >= args.id_colour_update and (
+                            identity.level() is None or id_sim >= identity.level() - args.id_margin))):
+                    identity.set_colour(hist, blend=0.1)    # follow slow light / pose changes of the target only
             if lock is None:
                 lock = {"t_det": info["t"], "t_meas": info["t"], "trk_hist": deque(maxlen=60)}
                 integ = [0.0, 0.0]

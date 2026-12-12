@@ -1,6 +1,6 @@
 # Handover: UGV text-guided tracking (AI course project)
 
-Last updated: 2026-12-10 -- **V1-V4 comparison (robot static test + simulator with the real servo), section 26.6;
+Last updated: 2026-12-12 -- **final state: section 27; re-recorded walks + colour fix, 26.8.** 2026-12-10: **V1-V4 comparison (robot static test + simulator with the real servo), section 26.6;
 V4 identity fix with torso colour, 26.5.** 2026-12-09: **V4 identity check written (`track.py --variant v4`), section 26.** 2026-12-08: **Jetson on the robot, V2/V3 (`track.py`), simulator results, first driving run: see
 section 25 first.** Before that: 2026-10-24 by Zakhar (29/30 sequences recorded, `record.py` + `run_seq.sh`); 2026-10-24 midterm fixes
 (camera-jump fix, zoom for far objects, quick GT + metrics in `eval/`)
@@ -1129,6 +1129,55 @@ Also added, **off by default**: "look closer" (`--id-look-thr 0.75` to enable) -
 nearly matches is centred and re-checked, a failed check turns back and blocks that direction for 8 s. Meant for the real
 but smaller edge effect (backpack 35 deg off: 0.76-0.84 vs a centred template). Not triggered in any live run yet; in
 replays (where the camera cannot turn) it turned toward the other people, so test it live before enabling.
+
+### 26.8 Re-recorded walks, colour-reference fix (2026-12-12)
+
+Recorded with `run_test.sh`, V4 only: `walk_side_v4_01` (prompt "a person", one walker), `leave_v4_01` ("a person" --
+the robot locked the man who stayed, so it became a look-alike-passes test), `cross_v4_01` ("a person in black", a man
+in a light shirt crosses in front 3x). Labels added to `eval/gt_walks.json` (every 10th frame, checked by eye).
+
+Live: walk_side 98% correct / 0% wrong (pan error mean 3.1, p90 6.1 deg while following from -40 to +63 deg); leave
+100% / 0% (the other man walked right in front at 22 s, no switch); **cross 51% / 44%**: held the target through two
+crossings, switched on the third (16.5 s). Mechanism (from the log): while the light-shirt man covered the target the
+colour match fell to 0.54 and 0.38 -- above the 0.35 veto -- and those mixed crops were blended into the reference colour;
+a few updates later the reference matched the light shirt (0.85-0.98) and the colour check approved the switch. Fix:
+the reference colour follows a detection only if colour >= `--id-colour-update 0.7` AND CLIP is at the target's usual
+level, blended at 10% instead of 30%.
+
+Replays (2 repeats each; correct / wrong):
+
+| Recording | before the fix | fix, margin 0.07 (default) | fix, margin 0.05 |
+|---|---|---|---|
+| walk_side_v4_01 | 92 / 0 | 91 / 1 | 92 / 0 |
+| cross_v4_01 | 79 / 13 | 77 / 13 | 83 / 10 |
+| walk_01 | ~75 / 1 (26.7) | 72 / 0 | 63 / 0 |
+| walk_03 | 99 / 0 | 99 / 0 | 99 / 0 |
+| walk_02, leave_v4_01 | no switch after the template | same | same |
+
+Caveat: the live crossing switch does not reproduce in the replay even with the old code (the recorded camera already
+followed the wrong man, the replay's first lock differs), so the fix rests on the logged mechanism, not on a replay win.
+Margin stays 0.07 (0.05 costs walk_01 ~10 points). With "a person" and two people side by side the first lock is a coin
+toss -- name the target ("a person in black").
+
+## 27. Final state (2026-12-12)
+
+What the project delivers (details in 25-26):
+- **V1-V4 in one script** (`track.py --variant v1|v2|v3|v4`) on the Jetson Orin on the robot: detector 32 ms (GPU),
+  capture -> command 43 ms median.
+- **Static target, robot** (26.6, 5 runs each): V2 settles in 1.0 s with 0.83 deg error; V1 2.0 s / 1.31 deg; V3 2.9 s /
+  0.87 deg; V4 (after 26.7) 5/5 held, template sim 0.91-0.97.
+- **Moving target, simulator with the measured servo** (26.6): V3/V4 2.2 deg (slow) / 11 deg (fast) at any detector
+  rate and with +300 ms latency; V2 6.4 / 18; V1 3.9-13 / 29-44, strongly rate-dependent.
+- **Look-alikes, V4** (26.5-26.8): replayed crossing 55% -> 99% correct on walk_03; live: walk_side 98%, leave 100%,
+  cross 51% (failure analysed and fixed, 26.8).
+- **Gimbal runaway fixed** with the measured servo model (0.22 s, 90 deg/s) and gentler gains (26.3).
+- **Test tooling**: `run_test.sh` (recorded robot test), `eval/score_track.py`, `eval/replay_eval.sh` + labels
+  (`eval/gt_walks.json`), `gimbal_probe.py`, simulator `--swap`.
+
+Not done / known limits: V1-V3 were not run on the walking / crossing scenarios on the robot (only V4); after the target
+leaves the image the template tracker clings to the background for up to 3 s (`--trk-max-s`); V3/V4 overshoot when the
+tracker cannot follow a small object; "look closer" (V4, opt-in) never tested live; prompt study (YOLO-World wording)
+not done beyond the notes in 25.8 / 26.6 ("a vacuum flask" for a metal bottle, colour + class for people).
 
 ### 26.2 Next steps for V4
 
